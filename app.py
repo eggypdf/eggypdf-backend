@@ -208,7 +208,7 @@ def _compress_pdf_file(saved, level):
         result = subprocess.run(
             [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smart_compress.py'),
              saved, out, str(max(1, COMPRESS_BUDGET_SECONDS - 2))],
-            timeout=COMPRESS_BUDGET_SECONDS, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            timeout=COMPRESS_BUDGET_SECONDS, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         if result.returncode == 0 and os.path.isfile(out) and 0 < os.path.getsize(out) < os.path.getsize(saved):
             return out, None, 200
         cleanup(out)
@@ -216,6 +216,9 @@ def _compress_pdf_file(saved, level):
             # Valid document, but no safe savings (including protected documents).
             shutil.copy2(saved, out)
             return out, None, 200
+        if isinstance(result.stderr, bytes) and result.stderr:
+            # The worker logs only the exception class, never document contents.
+            app.logger.warning("Smart compression worker: %s", result.stderr.decode('utf-8', errors='replace')[:120].strip())
         return None, "Could not safely optimize this PDF. Try a smaller or unlocked document.", 422
     except subprocess.TimeoutExpired:
         cleanup(out)
