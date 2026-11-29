@@ -59,7 +59,11 @@ def smart_compress(source, target, seconds=23):
         for span, obj in placements.values():
             if time.monotonic() >= deadline - 2:
                 break
-            if obj.get('/Subtype') != '/Image' or obj.get('/Filter') != '/DCTDecode':
+            filters_in = obj.get('/Filter')
+            if not isinstance(filters_in, (list, tuple)):
+                filters_in = [filters_in]
+            if obj.get('/Subtype') != '/Image' or list(filters_in) not in (
+                ['/DCTDecode'], ['/ASCII85Decode', '/DCTDecode'], ['/FlateDecode', '/DCTDecode']):
                 continue
             if any(k in obj for k in ('/SMask', '/Mask', '/ImageMask', '/Decode', '/Alternates', '/OPI')):
                 continue
@@ -75,7 +79,8 @@ def smart_compress(source, target, seconds=23):
             scale = min(1., max(1., span * 150 / 72) / max(w,h))
             size = (max(1, round(w*scale)), max(1, round(h*scale)))
             try:
-                with Image.open(io.BytesIO(raw)) as im:
+                jpeg = obj.get_data() if len(filters_in) > 1 else raw
+                with Image.open(io.BytesIO(jpeg)) as im:
                     if im.mode != {'/DeviceRGB':'RGB','/DeviceGray':'L','/DeviceCMYK':'CMYK'}[str(color)]:
                         continue
                     icc = im.info.get('icc_profile')
