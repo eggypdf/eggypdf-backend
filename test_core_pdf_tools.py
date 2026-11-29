@@ -38,6 +38,32 @@ class CorePdfToolRegressionTests(unittest.TestCase):
                 self.assertEqual(len(PdfReader(io.BytesIO(response.data)).pages), 1)
                 self.assertLessEqual(len(response.data), len(original))
 
+    def test_smart_compress_reduces_image_heavy_pdf(self):
+        from pypdf import PdfReader
+        from reportlab.lib.utils import ImageReader
+        import random
+        rng = random.Random(123)
+        image = Image.frombytes("RGB", (1600, 2000), rng.randbytes(1600 * 2000 * 3))
+        jpeg = io.BytesIO()
+        image.save(jpeg, format="JPEG", quality=95)
+        jpeg.seek(0)
+        doc = io.BytesIO()
+        from reportlab import rl_config
+        with mock.patch.object(rl_config, "useA85", False):
+            c = canvas.Canvas(doc, pagesize=(300, 400))
+            c.drawImage(ImageReader(jpeg), 0, 0, width=300, height=400)
+        c.drawString(40, 340, "Text must survive")
+        c.save()
+        original = doc.getvalue()
+        response = self.client.post("/api/compress",
+            data={"file": (io.BytesIO(original), "image.pdf"), "level": "smart"},
+            content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 200, response.data[:200])
+        output = PdfReader(io.BytesIO(response.data))
+        self.assertEqual(len(output.pages), 1)
+        self.assertEqual(output.pages[0].extract_text(), PdfReader(io.BytesIO(original)).pages[0].extract_text())
+        self.assertLess(len(response.data), len(original) * 0.8)
+
     def test_compress_timeout_returns_prompt_error(self):
         with mock.patch.object(app_module.subprocess, "run",
                                side_effect=app_module.subprocess.TimeoutExpired(cmd="worker", timeout=25)):
