@@ -18,6 +18,11 @@ def smart_compress(source, target, seconds=23):
     # Avoid altering signed, interactive, archived or layered documents.
     if any(key in root for key in ('/AcroForm', '/Perms', '/OCProperties', '/OutputIntents', '/StructTreeRoot')):
         return False
+    if any('/Annots' in page for page in reader.pages) or '/Names' in root or '/AF' in root:
+        return False
+    original_text = [page.extract_text() for page in reader.pages]
+    if time.monotonic() >= deadline:
+        return False
     for page in reader.pages:
         piece = page.get('/PieceInfo')
         if piece and '/AdobePhotoshop' in piece.get_object():
@@ -32,8 +37,8 @@ def smart_compress(source, target, seconds=23):
     for page in writer.pages:
         if time.monotonic() >= deadline:
             return False
-        res = page.get('/Resources', DictionaryObject()).get_object()
-        xobjs = res.get('/XObject', DictionaryObject()).get_object()
+        res = (page.get('/Resources') or DictionaryObject()).get_object()
+        xobjs = (res.get('/XObject') or DictionaryObject()).get_object()
         if '/Pattern' in res or any(v.get_object().get('/Subtype') == '/Form' for v in xobjs.values()):
             eligible = False
         # Conservative sizing: maximum page dimension, including UserUnit.
@@ -102,8 +107,8 @@ def smart_compress(source, target, seconds=23):
     result = PdfReader(target, strict=True)
     if len(result.pages) != len(reader.pages):
         return False
-    for before, after in zip(reader.pages, result.pages):
-        if before.extract_text() != after.extract_text() or before.mediabox != after.mediabox:
+    for i, (before, after) in enumerate(zip(reader.pages, result.pages)):
+        if original_text[i] != after.extract_text() or before.mediabox != after.mediabox:
             return False
     return True
 
@@ -114,5 +119,6 @@ if __name__ == '__main__':
         limit = 768 * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         sys.exit(0 if smart_compress(sys.argv[1], sys.argv[2], float(sys.argv[3])) else 2)
-    except Exception:
+    except Exception as exc:
+        print('Smart compression failed: ' + type(exc).__name__, file=sys.stderr)
         sys.exit(1)
