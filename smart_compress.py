@@ -116,7 +116,9 @@ def smart_compress(source, target, seconds=23):
     optimize = getattr(writer, 'compress_identical_objects', None)
     if callable(optimize):
         try:
-            optimize(remove_identicals=True, remove_orphans=True)
+            # Both old and current pypdf default to duplicate and orphan removal.
+            # Avoid deprecated keyword names removed by pypdf 7.
+            optimize()
         except (TypeError, AttributeError):
             pass
     with open(target, 'wb') as fh:
