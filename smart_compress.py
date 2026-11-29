@@ -20,6 +20,13 @@ def smart_compress(source, target, seconds=23):
         return False
     if any('/Annots' in page for page in reader.pages) or '/Names' in root or '/AF' in root:
         return False
+    # Fast exit for already-small, ordinary documents with no image resources
+    # or Photoshop payload. Do not rebuild an already compact text document.
+    def has_image_work(page):
+        res = (page.get('/Resources') or DictionaryObject()).get_object()
+        return bool(res.get('/XObject') or page.get('/PieceInfo'))
+    if not any(has_image_work(page) for page in reader.pages):
+        return False
     original_text = [page.extract_text() for page in reader.pages]
     if time.monotonic() >= deadline:
         return False
@@ -99,9 +106,32 @@ def smart_compress(source, target, seconds=23):
                 continue
     if time.monotonic() >= deadline:
         return False
-    writer.compress_identical_objects(remove_identicals=True, remove_orphans=True)
+    # pypdf versions differ in their optimization API. The subsequent
+    # pikepdf rewrite also removes unreachable objects, including editing data.
+    optimize = getattr(writer, 'compress_identical_objects', None)
+    if callable(optimize):
+        try:
+            optimize(remove_identicals=True, remove_orphans=True)
+        except (TypeError, AttributeError):
+            pass
     with open(target, 'wb') as fh:
         writer.write(fh)
+    # Use a second, lossless structural pass only when the result needs it
+    # and there is time available. Keep the first candidate if cleanup fails.
+    if time.monotonic() < deadline - 3:
+        compact = target + '.compact'
+        try:
+            import pikepdf
+            with pikepdf.open(target) as pdf:
+                pdf.save(compact, compress_streams=True,
+                         object_stream_mode=pikepdf.ObjectStreamMode.generate)
+            if os.path.getsize(compact) < os.path.getsize(target):
+                os.replace(compact, target)
+        except Exception:
+            pass
+        finally:
+            if os.path.exists(compact):
+                os.unlink(compact)
     if os.path.getsize(target) >= os.path.getsize(source):
         return False
     result = PdfReader(target, strict=True)
@@ -116,7 +146,7 @@ def smart_compress(source, target, seconds=23):
 if __name__ == '__main__':
     try:
         import resource
-        limit = 768 * 1024 * 1024
+        limit = 512 * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         sys.exit(0 if smart_compress(sys.argv[1], sys.argv[2], float(sys.argv[3])) else 2)
     except Exception as exc:
