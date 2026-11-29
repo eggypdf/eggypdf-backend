@@ -24,46 +24,34 @@ class CorePdfToolRegressionTests(unittest.TestCase):
         buf.seek(0)
         return buf.getvalue()
 
-    def test_compress_all_levels_return_valid_pdf_when_ghostscript_times_out(self):
-        # Compression must complete safely even if Ghostscript is too slow.
+    def test_smart_and_legacy_modes_return_valid_pdf(self):
         from pypdf import PdfReader
         original = self._pdf_bytes()
-
-        for level in ("low", "medium", "high"):
+        for level in ("smart", "low", "medium", "high"):
             with self.subTest(level=level):
-                with mock.patch.object(
-                    app_module.subprocess, "run",
-                    side_effect=app_module.subprocess.TimeoutExpired(cmd="gs", timeout=40),
-                ) as runner:
-                    response = self.client.post(
-                        "/api/compress",
-                        data={"file": (io.BytesIO(original), "sample.pdf"), "level": level},
-                        content_type="multipart/form-data",
-                    )
+                response = self.client.post(
+                    "/api/compress",
+                    data={"file": (io.BytesIO(original), "sample.pdf"), "level": level},
+                    content_type="multipart/form-data",
+                )
                 self.assertEqual(response.status_code, 200, response.data[:200])
-                self.assertEqual(response.mimetype, "application/pdf")
                 self.assertEqual(len(PdfReader(io.BytesIO(response.data)).pages), 1)
-                self.assertEqual(runner.call_count, 1)
-                self.assertEqual(runner.call_args.kwargs["timeout"], 40)
+                self.assertLessEqual(len(response.data), len(original))
 
-    def test_compress_does_not_return_broken_ghostscript_output(self):
-        from pypdf import PdfReader
-        original = self._pdf_bytes()
+    def test_compress_timeout_returns_prompt_error(self):
+        with mock.patch.object(app_module.subprocess, "run",
+                               side_effect=app_module.subprocess.TimeoutExpired(cmd="worker", timeout=25)):
+            response = self.client.post("/api/compress",
+                data={"file": (io.BytesIO(self._pdf_bytes()), "sample.pdf"), "level": "smart"},
+                content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 504)
 
-        def invalid_ghostscript_output(cmd, **kwargs):
-            out_arg = next(x for x in cmd if x.startswith("-sOutputFile="))
-            with open(out_arg.split("=", 1)[1], "wb") as fh:
-                fh.write(b"%PDF-invalid")
-            return mock.Mock(returncode=0)
-
-        with mock.patch.object(app_module.subprocess, "run", side_effect=invalid_ghostscript_output):
-            response = self.client.post(
-                "/api/compress",
-                data={"file": (io.BytesIO(original), "sample.pdf"), "level": "medium"},
-                content_type="multipart/form-data",
-            )
-        self.assertEqual(response.status_code, 200, response.data[:200])
-        self.assertEqual(len(PdfReader(io.BytesIO(response.data)).pages), 1)
+    def test_compress_worker_failure_returns_error(self):
+        with mock.patch.object(app_module.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            response = self.client.post("/api/compress",
+                data={"file": (io.BytesIO(self._pdf_bytes()), "sample.pdf"), "level": "smart"},
+                content_type="multipart/form-data")
+        self.assertEqual(response.status_code, 422)
 
     def test_compress_invalid_level_rejected(self):
         response = self.client.post(

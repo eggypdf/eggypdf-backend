@@ -193,127 +193,36 @@ import threading, time
 # fallback runs only when the primary pass could not shrink the file at all.
 # Low keeps Bicubic resampling for the best visual quality; Medium/High use the
 # much faster Average resampling, which is what made big PDFs crawl before.
-COMPRESS_PROFILES = {
-    'low': {
-        'primary':  {'preset': '/ebook',  'dpi': 150, 'jpegq': 90, 'resample': '/Bicubic'},
-        'fallback': {'preset': '/ebook',  'dpi': 125, 'jpegq': 86, 'resample': '/Bicubic'},
-    },
-    'medium': {
-        'primary':  {'preset': '/ebook',  'dpi': 110, 'jpegq': 80, 'resample': '/Average'},
-        'fallback': {'preset': '/ebook',  'dpi': 90,  'jpegq': 74, 'resample': '/Average'},
-    },
-    'high': {
-        'primary':  {'preset': '/screen', 'dpi': 72,  'jpegq': 62, 'resample': '/Average'},
-        'fallback': {'preset': '/screen', 'dpi': 60,  'jpegq': 55, 'resample': '/Average'},
-    },
-}
-
-# One hard time budget for the WHOLE job (not 180s per Ghostscript pass), so a
-# slow server can never hold a request open for 6+ minutes.
-COMPRESS_BUDGET_SECONDS = int(os.environ.get('COMPRESS_BUDGET_SECONDS', '170'))
-# Render's small instances have little CPU/RAM. Running two Ghostscript jobs at
-# once makes both slower (or gets the process OOM-killed), so jobs take turns.
-_COMPRESS_SLOTS = threading.BoundedSemaphore(int(os.environ.get('COMPRESS_CONCURRENCY', '1')))
+# One smart mode, including legacy clients. A subprocess enforces the deadline
+# even when a PDF library stalls. Queue time is separately bounded.
+COMPRESS_BUDGET_SECONDS = max(5, min(30, int(os.environ.get('COMPRESS_BUDGET_SECONDS', '25'))))
+_COMPRESS_SLOTS = threading.BoundedSemaphore(1)
 COMPRESS_JOB_TTL_SECONDS = 15 * 60
-
 _compress_jobs = {}
 _compress_jobs_lock = threading.Lock()
 
-
 def _compress_pdf_file(saved, level):
-    """Compress `saved`. Returns (out_path, error_message, http_status).
-
-    out_path is a new file in OUTPUT_FOLDER on success; the caller owns it.
-    The input file is never modified or deleted here.
-    """
-    selected = COMPRESS_PROFILES.get(level, COMPRESS_PROFILES['medium'])
-    original_size = os.path.getsize(saved)
-    deadline = time.monotonic() + COMPRESS_BUDGET_SECONDS
-    candidates = []
-    timed_out = False
-
-    # Fast lossless pass first: takes seconds, so even if Ghostscript runs out
-    # of time below we still have a valid result for text/vector-heavy PDFs.
-    pike_out = make_output_path('pdf')
-    try:
-        import pikepdf
-        with pikepdf.open(saved) as pdf:
-            pdf.save(
-                pike_out,
-                compress_streams=True,
-                object_stream_mode=pikepdf.ObjectStreamMode.generate,
-                recompress_flate=True,
-            )
-        if os.path.exists(pike_out) and os.path.getsize(pike_out) > 0:
-            candidates.append(pike_out)
-        else:
-            cleanup(pike_out)
-    except Exception:
-        cleanup(pike_out)
-
-    def run_ghostscript(profile):
-        nonlocal timed_out
-        remaining = deadline - time.monotonic()
-        if remaining < 8:
-            timed_out = True
-            return None
-        out_path = make_output_path('pdf')
-        try:
-            dpi = profile['dpi']
-            rs = profile['resample']
-            result = subprocess.run([
-                'gs', '-dSAFER', '-sDEVICE=pdfwrite', '-dCompatibilityLevel=1.4',
-                f"-dPDFSETTINGS={profile['preset']}",
-                '-dNOPAUSE', '-dQUIET', '-dBATCH',
-                '-dCompressFonts=true', '-dSubsetFonts=true',
-                '-dDownsampleColorImages=true', f'-dColorImageDownsampleType={rs}',
-                f'-dColorImageResolution={dpi}', '-dColorImageDownsampleThreshold=1.0',
-                '-dDownsampleGrayImages=true', f'-dGrayImageDownsampleType={rs}',
-                f'-dGrayImageResolution={dpi}', '-dGrayImageDownsampleThreshold=1.0',
-                '-dDownsampleMonoImages=true', f'-dMonoImageResolution={max(150, dpi * 2)}',
-                '-dAutoFilterColorImages=false', '-dColorImageFilter=/DCTEncode',
-                '-dAutoFilterGrayImages=false', '-dGrayImageFilter=/DCTEncode',
-                f"-dJPEGQ={profile['jpegq']}",
-                f'-sOutputFile={out_path}', saved
-            ], capture_output=True, timeout=remaining)
-            if result.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-                return out_path
-        except subprocess.TimeoutExpired:
-            # subprocess.run already killed Ghostscript for us.
-            timed_out = True
-        except Exception:
-            pass
-        cleanup(out_path)
-        return None
-
-    primary_out = run_ghostscript(selected['primary'])
-    if primary_out:
-        candidates.append(primary_out)
-
-    # Only try the stronger pass if the first one did not shrink the file AND
-    # there is still time left in the budget.
-    if not primary_out or os.path.getsize(primary_out) >= original_size:
-        fallback_out = run_ghostscript(selected['fallback'])
-        if fallback_out:
-            candidates.append(fallback_out)
-
-    if not candidates:
-        if timed_out:
-            return None, "This PDF is too heavy to compress right now. Try the High level, or a smaller file.", 504
-        return None, "We could not compress this PDF. The file may be damaged or use an unsupported structure.", 500
-
-    best = min(candidates, key=os.path.getsize)
-    best_size = os.path.getsize(best)
+    import sys
     out = make_output_path('pdf')
-
-    # Accept any genuine size reduction. Never return a larger file.
-    if 0 < best_size < original_size:
-        shutil.move(best, out)
-    else:
-        shutil.copy2(saved, out)
-
-    cleanup(*candidates)
-    return out, None, 200
+    try:
+        result = subprocess.run(
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smart_compress.py'),
+             saved, out, str(max(1, COMPRESS_BUDGET_SECONDS - 2))],
+            timeout=COMPRESS_BUDGET_SECONDS, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode == 0 and os.path.isfile(out) and 0 < os.path.getsize(out) < os.path.getsize(saved):
+            return out, None, 200
+        cleanup(out)
+        if result.returncode == 2:
+            # Valid document, but no safe savings (including protected documents).
+            shutil.copy2(saved, out)
+            return out, None, 200
+        return None, "Could not safely optimize this PDF. Try a smaller or unlocked document.", 422
+    except subprocess.TimeoutExpired:
+        cleanup(out)
+        return None, "Compression reached the processing time limit. Try a smaller PDF.", 504
+    except Exception:
+        cleanup(out)
+        return None, "Compression failed. Please retry.", 500
 
 
 def _reap_compress_jobs():
@@ -331,13 +240,18 @@ def _reap_compress_jobs():
 def _compress_worker(job_id, saved, level):
     out, err, status = None, "Compression failed unexpectedly. Please try again.", 500
     try:
-        with _COMPRESS_SLOTS:
+        if not _COMPRESS_SLOTS.acquire(timeout=8):
+            err, status = "The compressor is busy. Please retry shortly.", 503
+            return
+        try:
             with _compress_jobs_lock:
                 job = _compress_jobs.get(job_id)
                 if job is None:  # reaped while waiting in the queue
                     return
                 job['status'] = 'processing'
             out, err, status = _compress_pdf_file(saved, level)
+        finally:
+            _COMPRESS_SLOTS.release()
     except Exception:
         pass
     finally:
@@ -361,7 +275,9 @@ def compress_pdf():
     if not f or not allowed_file(f.filename, {'pdf'}):
         return jsonify({"error": "Please upload a valid PDF file."}), 400
 
-    level = (request.form.get('level', 'medium') or 'medium').strip().lower()
+    level = (request.form.get('level', 'smart') or 'smart').strip().lower()
+    if level not in {'smart', 'low', 'medium', 'high'}:
+        return jsonify({"error": "Unknown compression mode."}), 400
 
     saved = os.path.join(UPLOAD_FOLDER, f"{uuid.uuid4().hex}.pdf")
     f.save(saved)
@@ -375,6 +291,9 @@ def compress_pdf():
         _reap_compress_jobs()
         job_id = uuid.uuid4().hex
         with _compress_jobs_lock:
+            if sum(j['status'] in ('queued', 'processing') for j in _compress_jobs.values()) >= 2:
+                cleanup(saved)
+                return jsonify({"error": "The compressor is busy. Please retry shortly."}), 503
             _compress_jobs[job_id] = {'status': 'queued', 'created': time.time()}
         threading.Thread(target=_compress_worker, args=(job_id, saved, level), daemon=True).start()
         return jsonify({"job_id": job_id, "status": "queued"}), 202
@@ -382,8 +301,12 @@ def compress_pdf():
     # Legacy synchronous mode (old frontends / API callers): same result, but
     # now bounded by the time budget and taking turns with other compressions.
     try:
-        with _COMPRESS_SLOTS:
+        if not _COMPRESS_SLOTS.acquire(timeout=8):
+            return jsonify({"error": "The compressor is busy. Please retry shortly."}), 503
+        try:
             out, err, status = _compress_pdf_file(saved, level)
+        finally:
+            _COMPRESS_SLOTS.release()
     finally:
         cleanup(saved)
     if not out:
