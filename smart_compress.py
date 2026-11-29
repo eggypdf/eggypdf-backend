@@ -18,6 +18,18 @@ def smart_compress(source, target, seconds=23):
     # Avoid altering signed, interactive, archived or layered documents.
     if any(key in root for key in ('/AcroForm', '/Perms', '/OCProperties', '/OutputIntents', '/StructTreeRoot')):
         return False
+    if any('/Annots' in page for page in reader.pages) or '/Names' in root or '/AF' in root:
+        return False
+    # Fast exit for already-small, ordinary documents with no image resources
+    # or Photoshop payload. Do not rebuild an already compact text document.
+    def has_image_work(page):
+        res = (page.get('/Resources') or DictionaryObject()).get_object()
+        return bool(res.get('/XObject') or page.get('/PieceInfo'))
+    if not any(has_image_work(page) for page in reader.pages):
+        return False
+    original_text = [page.extract_text() for page in reader.pages]
+    if time.monotonic() >= deadline:
+        return False
     for page in reader.pages:
         piece = page.get('/PieceInfo')
         if piece and '/AdobePhotoshop' in piece.get_object():
@@ -32,8 +44,8 @@ def smart_compress(source, target, seconds=23):
     for page in writer.pages:
         if time.monotonic() >= deadline:
             return False
-        res = page.get('/Resources', DictionaryObject()).get_object()
-        xobjs = res.get('/XObject', DictionaryObject()).get_object()
+        res = (page.get('/Resources') or DictionaryObject()).get_object()
+        xobjs = (res.get('/XObject') or DictionaryObject()).get_object()
         if '/Pattern' in res or any(v.get_object().get('/Subtype') == '/Form' for v in xobjs.values()):
             eligible = False
         # Conservative sizing: maximum page dimension, including UserUnit.
@@ -47,7 +59,11 @@ def smart_compress(source, target, seconds=23):
         for span, obj in placements.values():
             if time.monotonic() >= deadline - 2:
                 break
-            if obj.get('/Subtype') != '/Image' or obj.get('/Filter') != '/DCTDecode':
+            filters_in = obj.get('/Filter')
+            if not isinstance(filters_in, (list, tuple)):
+                filters_in = [filters_in]
+            if obj.get('/Subtype') != '/Image' or list(filters_in) not in (
+                ['/DCTDecode'], ['/ASCII85Decode', '/DCTDecode'], ['/FlateDecode', '/DCTDecode']):
                 continue
             if any(k in obj for k in ('/SMask', '/Mask', '/ImageMask', '/Decode', '/Alternates', '/OPI')):
                 continue
@@ -63,7 +79,8 @@ def smart_compress(source, target, seconds=23):
             scale = min(1., max(1., span * 150 / 72) / max(w,h))
             size = (max(1, round(w*scale)), max(1, round(h*scale)))
             try:
-                with Image.open(io.BytesIO(raw)) as im:
+                jpeg = obj.get_data() if len(filters_in) > 1 else raw
+                with Image.open(io.BytesIO(jpeg)) as im:
                     if im.mode != {'/DeviceRGB':'RGB','/DeviceGray':'L','/DeviceCMYK':'CMYK'}[str(color)]:
                         continue
                     icc = im.info.get('icc_profile')
@@ -94,16 +111,39 @@ def smart_compress(source, target, seconds=23):
                 continue
     if time.monotonic() >= deadline:
         return False
-    writer.compress_identical_objects(remove_identicals=True, remove_orphans=True)
+    # pypdf versions differ in their optimization API. The subsequent
+    # pikepdf rewrite also removes unreachable objects, including editing data.
+    optimize = getattr(writer, 'compress_identical_objects', None)
+    if callable(optimize):
+        try:
+            optimize(remove_identicals=True, remove_orphans=True)
+        except (TypeError, AttributeError):
+            pass
     with open(target, 'wb') as fh:
         writer.write(fh)
+    # Use a second, lossless structural pass only when the result needs it
+    # and there is time available. Keep the first candidate if cleanup fails.
+    if time.monotonic() < deadline - 3:
+        compact = target + '.compact'
+        try:
+            import pikepdf
+            with pikepdf.open(target) as pdf:
+                pdf.save(compact, compress_streams=True,
+                         object_stream_mode=pikepdf.ObjectStreamMode.generate)
+            if os.path.getsize(compact) < os.path.getsize(target):
+                os.replace(compact, target)
+        except Exception:
+            pass
+        finally:
+            if os.path.exists(compact):
+                os.unlink(compact)
     if os.path.getsize(target) >= os.path.getsize(source):
         return False
     result = PdfReader(target, strict=True)
     if len(result.pages) != len(reader.pages):
         return False
-    for before, after in zip(reader.pages, result.pages):
-        if before.extract_text() != after.extract_text() or before.mediabox != after.mediabox:
+    for i, (before, after) in enumerate(zip(reader.pages, result.pages)):
+        if original_text[i] != after.extract_text() or before.mediabox != after.mediabox:
             return False
     return True
 
@@ -111,8 +151,9 @@ def smart_compress(source, target, seconds=23):
 if __name__ == '__main__':
     try:
         import resource
-        limit = 768 * 1024 * 1024
+        limit = 512 * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         sys.exit(0 if smart_compress(sys.argv[1], sys.argv[2], float(sys.argv[3])) else 2)
-    except Exception:
+    except Exception as exc:
+        print('Smart compression failed: ' + type(exc).__name__, file=sys.stderr)
         sys.exit(1)

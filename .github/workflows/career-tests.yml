@@ -25,7 +25,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install minimal test dependencies
-        run: pip install Flask Flask-Cors Werkzeug pypdf Pillow requests python-docx reportlab standardwebhooks
+        run: pip install Flask Flask-Cors Werkzeug pypdf pikepdf Pillow requests python-docx reportlab standardwebhooks
       - name: Validate launch hardening module
         run: python -m py_compile launch_hardening.py wsgi.py
       - name: Run Career Pro tests
