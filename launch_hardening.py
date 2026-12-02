@@ -222,11 +222,16 @@ def _career_email_resume():
 
         if resume_html.strip():
             # Preferred: real text PDF that applicant tracking systems can read.
-            from resume_pdf import ResumePdfError, render_resume_pdf
+            try:
+                from resume_pdf import ResumePdfError, render_resume_pdf
+            except Exception as exc:  # deploy is missing the PDF renderer
+                raise RuntimeError("Resume email is temporarily unavailable. Please download the PDF instead.") from exc
             try:
                 decoded = render_resume_pdf(resume_html)
             except ResumePdfError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
+            except Exception as exc:
+                raise RuntimeError("We could not build your resume PDF. Please try again.") from exc
             pdf_base64 = base64.b64encode(decoded).decode("ascii")
         else:
             # Older frontends still upload an already-built PDF.
