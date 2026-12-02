@@ -6,6 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libreoffice-calc \
     libreoffice-impress \
     poppler-utils \
+    tesseract-ocr \
+    tesseract-ocr-eng \
     fonts-liberation \
     fonts-dejavu-core \
     && apt-get clean \
