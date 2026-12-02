@@ -51,6 +51,8 @@ def cancel_renewal():
             return jsonify({"success": False, "error": "No active Career Pro subscription was found."}), 404
         if row.get("source") != "dodo":
             return jsonify({"success": False, "error": "Creator promotional access does not have an automatic renewal to cancel."}), 400
+        if row.get("plan") == "starter":
+            return jsonify({"success": False, "error": "The Starter pass is a one-time payment. It ends automatically after 7 days and never renews."}), 400
         subscription_id = (row.get("dodo_subscription_id") or "").strip()
         if not career_routes._valid(subscription_id, "sub_"):
             return jsonify({"success": False, "error": "This subscription is missing its Dodo Payments subscription ID."}), 409

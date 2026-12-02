@@ -25,11 +25,16 @@ class BillingV1Tests(unittest.TestCase):
 
     def test_plans_lock_expected_pricing(self):
         data = self.client.get('/api/billing/plans').get_json()
-        self.assertEqual(data['default_plan'], 'yearly')
+        self.assertEqual(data['default_plan'], 'starter')
+        self.assertEqual(data['starter']['price_usd'], 3.99)
+        self.assertEqual(data['starter']['days'], 7)
         self.assertEqual(data['monthly']['price_usd'], 6.99)
         self.assertEqual(data['yearly']['price_usd'], 48)
+        self.assertEqual(data['starter']['credits'], 1000)
         self.assertEqual(data['monthly']['credits'], 2000)
-        self.assertEqual(data['yearly']['credits'], 2000)
+        self.assertEqual(data['yearly']['credits'], 2500)
+        self.assertEqual([data[k]['name'] for k in ('starter', 'monthly', 'yearly')], ['Starter', 'Basic', 'Pro'])
+        self.assertNotIn('env', data['starter'])
 
     @patch.object(billing, '_entitlement_full')
     @patch.object(billing, 'wallet')

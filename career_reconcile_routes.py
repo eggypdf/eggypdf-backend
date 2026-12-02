@@ -6,7 +6,8 @@ Two recovery paths are supported:
    Career Pro subscription.
 
 Both paths verify the configured Career Pro product before creating/updating the
-Supabase entitlement and 2,000-credit wallet.
+Supabase entitlement and the plan's credit wallet (see career_plans.py). One-time
+Starter passes are recovered the same way from the successful payment.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from typing import Any
 
 from flask import Blueprint, jsonify
 
+import career_plans
 import career_routes
 from account_routes import current_account_user, grant_career_pro
 from career_billing import _request, wallet
@@ -25,17 +27,13 @@ SUCCESS_STATES = {"succeeded", "success", "paid"}
 
 
 def _products() -> dict[str, str]:
-    return {
-        "monthly": (os.getenv("DODO_CAREER_MONTHLY_PRODUCT_ID") or "").strip(),
-        "yearly": (os.getenv("DODO_CAREER_YEARLY_PRODUCT_ID") or "").strip(),
-    }
+    """Subscription (Basic/Pro) products only; Starter is a one-time payment."""
+    return {k: v for k, v in career_plans.products().items() if k in career_plans.SUBSCRIPTION_PLANS}
 
 
 def _plan(product_id: str) -> str | None:
-    for name, configured in _products().items():
-        if configured and configured == product_id:
-            return name
-    return None
+    plan = career_plans.plan_for_product(product_id)
+    return plan if plan in career_plans.SUBSCRIPTION_PLANS else None
 
 
 def _metadata(obj: dict[str, Any] | None) -> dict[str, Any]:
@@ -84,55 +82,63 @@ def _patch_entitlement(
     checkout_id: str | None = None,
     payment_id: str | None = None,
 ) -> None:
-    subscription_id = str(
-        subscription.get("subscription_id") or subscription.get("id") or ""
-    ).strip() or None
-    sub_status = str(subscription.get("status") or "active").strip().lower()
-    cancel_next = bool(subscription.get("cancel_at_next_billing_date"))
-    next_billing = subscription.get("next_billing_date")
-    previous_billing = subscription.get("previous_billing_date")
-    created_at = subscription.get("created_at") or datetime.now(timezone.utc).isoformat()
-
-    # First guarantee the entitlement row exists.
-    grant_career_pro(
+    result = career_plans.apply_subscription(
         user_id,
-        product_id=product_id,
+        plan=plan,
+        subscription=subscription,
         checkout_id=checkout_id,
         payment_id=payment_id,
     )
-
-    # Then enrich it with V1 subscription fields.
-    payload = {
-        "status": "active" if sub_status == "active" else sub_status,
-        "plan": plan,
-        "source": "dodo",
-        "dodo_subscription_id": subscription_id,
-        "purchased_at": created_at,
-        "current_period_start": previous_billing,
-        "current_period_end": next_billing,
-        "cancel_at_period_end": cancel_next,
-        "access_ends_at": next_billing if cancel_next and sub_status == "active" else None,
-        "monthly_credits": 2000,
-    }
-    r = _request(
-        "PATCH",
-        "/rest/v1/career_entitlements",
-        params={"user_id": f"eq.{user_id}"},
-        json=payload,
-        prefer="return=minimal",
-    )
-    if not r.ok:
-        raise RuntimeError(
-            "Payment was verified, but EggyPDF could not finish activating Career Pro."
-        )
-
-    # Wallet initialization must not revoke/erase a verified entitlement. If the
-    # wallet RPC has an issue, /api/account/me can still report Career Pro active
-    # and credits can recover independently.
+    if result.get("ignored") == "stale_subscription_event":
+        return
+    # Wallet initialization must not revoke/erase a verified entitlement.
     try:
         wallet(user_id, refresh=True)
     except RuntimeError:
         pass
+
+
+def _owner_ok(user: dict[str, Any], *objects: dict[str, Any] | None) -> bool:
+    owner_ids = _owner_ids(*objects)
+    if owner_ids:
+        return user["id"] in owner_ids
+    account_email = str(user.get("email") or "").strip().lower()
+    return bool(account_email and account_email in _candidate_emails(*objects))
+
+
+def _recent_starter_payment(email: str) -> dict[str, Any] | None:
+    """Newest paid Starter payment (inside its 7 days) for this customer email."""
+    starter = career_plans.product_id("starter")
+    email = str(email or "").strip().lower()
+    if not starter or not email:
+        return None
+    try:
+        customers = career_routes._dodo("GET", "/customers", params={"email": email, "page_size": 100, "page_number": 0})
+    except RuntimeError:
+        return None
+    newest: dict[str, Any] | None = None
+    cutoff = datetime.now(timezone.utc).timestamp() - career_plans.STARTER_DAYS * 86400
+    for customer in _items(customers):
+        if str(customer.get("email") or "").strip().lower() != email:
+            continue
+        customer_id = str(customer.get("customer_id") or customer.get("id") or "").strip()
+        if not customer_id:
+            continue
+        try:
+            record = career_routes._dodo("GET", "/payments", params={"customer_id": customer_id, "page_size": 100, "page_number": 0})
+        except RuntimeError:
+            continue
+        for p in _items(record):
+            if str(p.get("status") or "").strip().lower() not in SUCCESS_STATES:
+                continue
+            if p.get("subscription_id") or not career_plans.is_starter_payment(p):
+                continue
+            created = career_plans.parse_dt(p.get("created_at"))
+            if not created or created.timestamp() <= cutoff:
+                continue
+            if newest is None or str(p.get("created_at")) > str(newest.get("created_at")):
+                newest = p
+    return newest
 
 
 def _latest_successful_payment(subscription_id: str) -> tuple[str | None, str | None]:
@@ -238,6 +244,23 @@ def reconcile_account():
 
         match = _find_active_subscription_by_email(email)
         if not match:
+            starter_payment = _recent_starter_payment(email)
+            if starter_payment and _owner_ok(user, starter_payment):
+                result = career_plans.activate_starter(user["id"], payment=starter_payment)
+                if result.get("active"):
+                    credits = None
+                    try:
+                        credits = wallet(user["id"], refresh=True)
+                    except RuntimeError:
+                        pass
+                    return jsonify({
+                        "success": True,
+                        "active": True,
+                        "found_subscription": False,
+                        "plan": result.get("plan"),
+                        "access_ends_at": result.get("access_ends_at"),
+                        "credits": credits,
+                    })
             return jsonify({
                 "success": True,
                 "active": False,
@@ -327,7 +350,30 @@ def reconcile_checkout(identifier: str):
 
         subscription_id = str(payment.get("subscription_id") or "").strip()
         if not subscription_id:
-            return jsonify({"success": False, "error": "The completed payment did not create a Career Pro subscription."}), 409
+            if not career_plans.is_starter_payment(payment):
+                return jsonify({"success": False, "error": "The completed payment is not an EggyPDF Career Pro plan."}), 409
+            if not _owner_ok(user, checkout, payment):
+                return jsonify({
+                    "success": False,
+                    "error": "EggyPDF could not safely link this payment to the signed-in account. Sign in with the email used at checkout.",
+                }), 403
+            result = career_plans.activate_starter(user["id"], payment=payment, checkout_id=identifier)
+            credits = None
+            if result.get("active"):
+                try:
+                    credits = wallet(user["id"], refresh=True)
+                except RuntimeError:
+                    pass
+            return jsonify({
+                "success": True,
+                "paid": True,
+                "active": bool(result.get("active")),
+                "expired": bool(result.get("expired")),
+                "plan": result.get("plan") or "starter",
+                "payment_status": payment_status,
+                "access_ends_at": result.get("access_ends_at"),
+                "credits": credits,
+            })
 
         subscription = career_routes._dodo("GET", f"/subscriptions/{subscription_id}")
         product_id = str(subscription.get("product_id") or "").strip()

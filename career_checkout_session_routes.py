@@ -11,6 +11,7 @@ import os
 import requests
 from flask import Blueprint, jsonify, request
 
+import career_plans
 from account_routes import current_account_user
 
 checkout_session_bp = Blueprint(
@@ -31,8 +32,7 @@ def _dodo_base() -> str:
 
 
 def _product_id(plan: str) -> str:
-    name = "DODO_CAREER_YEARLY_PRODUCT_ID" if plan == "yearly" else "DODO_CAREER_MONTHLY_PRODUCT_ID"
-    return (os.getenv(name) or "").strip()
+    return career_plans.product_id(plan)
 
 
 def _safe_error(resp: requests.Response) -> str:
@@ -55,16 +55,23 @@ def create_checkout_session():
     try:
         user = current_account_user(required=True)
         data = request.get_json(silent=True) or {}
-        plan = str(data.get("plan") or "yearly").strip().lower()
-        if plan not in {"monthly", "yearly"}:
-            return jsonify({"success": False, "error": "Choose monthly or yearly."}), 400
+        plan = str(data.get("plan") or career_plans.DEFAULT_PLAN).strip().lower()
+        if plan == "annual":
+            plan = "yearly"
+        if plan not in career_plans.PLANS:
+            return jsonify({"success": False, "error": "Choose Starter, Basic or Pro."}), 400
+        plan_name = career_plans.PLANS[plan]["name"]
 
         product_id = _product_id(plan)
         if not product_id:
             return jsonify({
                 "success": False,
-                "error": f"Career Pro {plan} checkout is not configured yet.",
+                "error": f"Career Pro {plan_name} checkout is not configured yet.",
             }), 503
+
+        blocked = career_plans.checkout_block_reason(user["id"], plan)
+        if blocked:
+            return jsonify({"success": False, "error": blocked, "already_active": True}), 409
 
         api_key = (os.getenv("DODO_PAYMENTS_API_KEY") or "").strip()
         if not api_key:

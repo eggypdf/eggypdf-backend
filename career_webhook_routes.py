@@ -1,4 +1,4 @@
-"""Dodo Payments subscription webhook synchronization for Career Pro.
+"""Dodo Payments webhook synchronization for Career Pro (Starter, Basic, Pro).
 
 Dodo follows the Standard Webhooks specification. We verify the exact raw body
 before changing any EggyPDF entitlement state and use webhook-id for idempotency.
@@ -12,23 +12,11 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 from standardwebhooks.webhooks import Webhook
 
+import career_plans
 from career_billing import _request
 
 webhook_bp = Blueprint("career_webhooks", __name__, url_prefix="/api/webhooks")
-
-
-def _products() -> dict[str, str]:
-    return {
-        "monthly": os.getenv("DODO_CAREER_MONTHLY_PRODUCT_ID", "").strip(),
-        "yearly": os.getenv("DODO_CAREER_YEARLY_PRODUCT_ID", "").strip(),
-    }
-
-
-def _plan_for_product(product_id: str) -> str | None:
-    for plan, configured in _products().items():
-        if configured and configured == product_id:
-            return plan
-    return None
+_plan_for_product = career_plans.plan_for_product  # backwards-compatible name
 
 
 def _safe_supabase_error(resp, fallback: str) -> str:
@@ -72,23 +60,10 @@ def _mark_processed(webhook_id: str, event_type: str) -> None:
         raise RuntimeError(_safe_supabase_error(r, "Could not record webhook processing."))
 
 
-def _upsert_entitlement(user_id: str, payload: dict[str, Any]) -> None:
-    """Create or update an entitlement row for an account-aware subscription."""
-    body = {"user_id": user_id, **payload}
-    r = _request(
-        "POST",
-        "/rest/v1/career_entitlements",
-        params={"on_conflict": "user_id"},
-        json=body,
-        prefer="resolution=merge-duplicates,return=minimal",
-    )
-    if not r.ok:
-        raise RuntimeError(_safe_supabase_error(r, "Could not synchronize Career Pro entitlement."))
-
-
 def _sync_subscription(event_type: str, sub: dict[str, Any]) -> None:
-    product_id = str(sub.get("product_id") or "").strip()
-    plan = _plan_for_product(product_id)
+    plan = career_plans.plan_for_product(str(sub.get("product_id") or ""))
+    if plan == "starter":
+        return  # Starter is one-time; it is handled by payment.succeeded.
     if not plan:
         raise RuntimeError("Dodo subscription product does not match the configured Career Pro product IDs.")
 
@@ -97,35 +72,29 @@ def _sync_subscription(event_type: str, sub: dict[str, Any]) -> None:
     if not user_id:
         raise RuntimeError("Dodo subscription metadata is missing account_user_id.")
 
-    dodo_status = str(sub.get("status") or "").strip().lower()
-    cancel_next = bool(sub.get("cancel_at_next_billing_date"))
-    next_billing = sub.get("next_billing_date")
-    previous_billing = sub.get("previous_billing_date")
+    career_plans.apply_subscription(user_id, plan=plan, subscription=sub, event_type=event_type)
 
-    if event_type in {"subscription.active", "subscription.renewed"} or dodo_status == "active":
-        local_status = "active"
-    elif dodo_status == "on_hold" or event_type == "subscription.on_hold":
-        local_status = "on_hold"
-    elif dodo_status in {"cancelled", "failed", "expired"}:
-        local_status = dodo_status
-    else:
-        raise RuntimeError(f"Unsupported subscription state: {dodo_status or event_type}")
 
-    _upsert_entitlement(
-        user_id,
-        {
-            "status": local_status,
-            "product_id": product_id,
-            "plan": plan,
-            "source": "dodo",
-            "dodo_subscription_id": sub.get("subscription_id"),
-            "current_period_start": previous_billing,
-            "current_period_end": next_billing,
-            "cancel_at_period_end": cancel_next,
-            "access_ends_at": next_billing if cancel_next and local_status == "active" else None,
-            "monthly_credits": 2000,
-        },
-    )
+def _sync_payment(event_type: str, payment: dict[str, Any]) -> str:
+    """Handle one-time Starter payments and Starter refunds."""
+    if event_type == "payment.succeeded":
+        if payment.get("subscription_id") or not career_plans.is_starter_payment(payment):
+            return "ignored"
+        metadata = payment.get("metadata") or {}
+        user_id = str(metadata.get("account_user_id") or "").strip()
+        if not user_id:
+            # Not linkable from the webhook alone; checkout verification on the
+            # return page (email-matched) will activate it instead.
+            return "unlinked"
+        career_plans.activate_starter(user_id, payment=payment)
+        return "starter_activated"
+    return "ignored"
+
+
+def _sync_refund(refund: dict[str, Any]) -> str:
+    if career_plans.mark_starter_refunded(str(refund.get("payment_id") or "")):
+        return "starter_refunded"
+    return "ignored"
 
 
 @webhook_bp.post("/dodo")
@@ -158,6 +127,10 @@ def dodo_webhook():
         data = payload.get("data") or {}
         if event_type.startswith("subscription."):
             _sync_subscription(event_type, data)
+        elif event_type == "payment.succeeded":
+            _sync_payment(event_type, data)
+        elif event_type == "refund.succeeded":
+            _sync_refund(data)
 
         _mark_processed(webhook_id, event_type or "unknown")
         return jsonify({"received": True})

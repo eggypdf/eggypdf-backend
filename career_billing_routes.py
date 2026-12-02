@@ -1,6 +1,6 @@
 """Career Pro V1 billing API.
 
-Monthly/yearly checkout selection, account credit status and creator-code
+Starter/Basic/Pro checkout selection, account credit status and creator-code
 redemption live here so the existing PDF and ATS routes stay independent.
 """
 from __future__ import annotations
@@ -10,20 +10,18 @@ from datetime import datetime, timezone
 
 from flask import Blueprint, jsonify, request
 
+import career_plans
 import career_routes
 from account_routes import current_account_user, get_career_entitlement, grant_career_pro
 from career_billing import _request, recent_events, redeem_creator_code, wallet
 
 billing_bp = Blueprint("billing", __name__, url_prefix="/api/billing")
-MONTHLY_CREDITS = 2000
+MONTHLY_CREDITS = career_plans.credits_for("monthly")  # legacy name, Basic plan
 SUCCESS_STATES = {"succeeded", "success", "paid"}
 
 
 def _products() -> dict[str, str]:
-    return {
-        "monthly": os.getenv("DODO_CAREER_MONTHLY_PRODUCT_ID", "").strip(),
-        "yearly": os.getenv("DODO_CAREER_YEARLY_PRODUCT_ID", "").strip(),
-    }
+    return career_plans.products()
 
 
 def _user():
@@ -35,10 +33,7 @@ def _iso_now() -> str:
 
 
 def _plan_for_product(product_id: str) -> str | None:
-    for plan, configured_id in _products().items():
-        if configured_id and configured_id == product_id:
-            return plan
-    return None
+    return career_plans.plan_for_product(product_id)
 
 
 def _entitlement_full(user_id: str) -> dict | None:
@@ -66,50 +61,19 @@ def _save_subscription_fields(
     payment_id: str | None,
     subscription: dict,
 ) -> None:
-    grant_career_pro(
+    career_plans.apply_subscription(
         user_id,
-        product_id=product_id,
+        plan=plan,
+        subscription=subscription,
         checkout_id=checkout_id,
         payment_id=payment_id,
     )
-    subscription_id = (subscription.get("subscription_id") or "").strip() or None
-    current_start = subscription.get("previous_billing_date") or _iso_now()
-    current_end = subscription.get("next_billing_date")
-    status = (subscription.get("status") or "active").strip().lower()
-    if status not in {"active", "on_hold", "cancelled", "expired", "failed"}:
-        status = "active"
-    access_active = status == "active" or bool(subscription.get("cancel_at_next_billing_date"))
-    entitlement_status = "active" if access_active else ("on_hold" if status == "on_hold" else status)
-    access_ends = current_end if subscription.get("cancel_at_next_billing_date") else None
-
-    payload = {
-        "status": entitlement_status,
-        "plan": plan,
-        "source": "dodo",
-        "dodo_subscription_id": subscription_id,
-        "monthly_credits": MONTHLY_CREDITS,
-        "cancel_at_period_end": bool(subscription.get("cancel_at_next_billing_date")),
-        "purchased_at": subscription.get("created_at") or _iso_now(),
-        "current_period_start": current_start,
-        "current_period_end": current_end,
-        "access_ends_at": access_ends,
-    }
-    r = _request(
-        "PATCH",
-        "/rest/v1/career_entitlements",
-        params={"user_id": f"eq.{user_id}"},
-        json=payload,
-        prefer="return=minimal",
-    )
-    if not r.ok:
-        raise RuntimeError("Career Pro payment was verified, but the subscription record could not be completed.")
-    if entitlement_status == "active":
-        try:
-            wallet(user_id, refresh=True)
-        except RuntimeError:
-            # Entitlement is authoritative. A temporary wallet/RPC issue must
-            # never make a paid account look free.
-            pass
+    try:
+        wallet(user_id, refresh=True)
+    except RuntimeError:
+        # Entitlement is authoritative. A temporary wallet/RPC issue must
+        # never make a paid account look free.
+        pass
 
 
 def _checkout_record(identifier: str) -> dict:
@@ -132,28 +96,7 @@ def _subscription_record(subscription_id: str) -> dict:
 
 @billing_bp.get("/plans")
 def plans():
-    configured = _products()
-    return jsonify(
-        {
-            "success": True,
-            "default_plan": "yearly",
-            "monthly": {
-                "price_usd": 6.99,
-                "billing_label": "$6.99 USD billed monthly",
-                "credits": MONTHLY_CREDITS,
-                "configured": bool(configured["monthly"]),
-            },
-            "yearly": {
-                "price_usd": 48,
-                "billing_label": "$48 USD billed annually",
-                "effective_monthly_usd": 4,
-                "savings_usd": 35.88,
-                "savings_percent": 43,
-                "credits": MONTHLY_CREDITS,
-                "configured": bool(configured["yearly"]),
-            },
-        }
-    )
+    return jsonify(career_plans.public_plans())
 
 
 @billing_bp.get("/me")
@@ -232,13 +175,18 @@ def checkout():
     try:
         user = _user()
         data = request.get_json(silent=True) or {}
-        plan = (data.get("plan") or "yearly").strip().lower()
+        plan = (data.get("plan") or career_plans.DEFAULT_PLAN).strip().lower()
+        if plan == "annual":
+            plan = "yearly"
         products = _products()
         if plan not in products:
-            return jsonify({"success": False, "error": "Choose monthly or yearly."}), 400
+            return jsonify({"success": False, "error": "Choose Starter, Basic or Pro."}), 400
         product_id = products[plan]
         if not product_id:
-            return jsonify({"success": False, "error": f"Career Pro {plan} checkout is not configured yet."}), 503
+            return jsonify({"success": False, "error": f"Career Pro {career_plans.PLANS[plan]['name']} checkout is not configured yet."}), 503
+        blocked = career_plans.checkout_block_reason(user["id"], plan)
+        if blocked:
+            return jsonify({"success": False, "error": blocked, "already_active": True}), 409
 
         record = career_routes._dodo(
             "POST",
@@ -289,7 +237,28 @@ def verify_checkout(identifier: str):
 
         subscription_id = (payment.get("subscription_id") or "").strip()
         if not subscription_id:
-            raise ValueError("This payment did not create a Career Pro subscription.")
+            if not career_plans.is_starter_payment(payment):
+                raise ValueError("This payment is not an EggyPDF Career Pro plan.")
+            owner = str((payment.get("metadata") or {}).get("account_user_id") or "").strip()
+            if owner != user["id"]:
+                raise PermissionError("This Career Pro payment belongs to a different EggyPDF account.")
+            result = career_plans.activate_starter(user["id"], payment=payment, checkout_id=identifier)
+            credits = None
+            if result.get("active"):
+                try:
+                    credits = wallet(user["id"], refresh=True)
+                except RuntimeError:
+                    credits = None
+            return jsonify({
+                "success": True,
+                "paid": True,
+                "active": bool(result.get("active")),
+                "expired": bool(result.get("expired")),
+                "payment_status": payment_status or "succeeded",
+                "plan": result.get("plan") or "starter",
+                "access_ends_at": result.get("access_ends_at"),
+                "credits": credits,
+            })
         subscription = _subscription_record(subscription_id)
         product_id = (subscription.get("product_id") or "").strip()
         plan = _plan_for_product(product_id)

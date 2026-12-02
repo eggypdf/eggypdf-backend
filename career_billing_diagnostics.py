@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 from flask import Blueprint, jsonify
 
+import career_plans
 import career_routes
 from account_routes import current_account_user, get_career_entitlement
 from career_billing import wallet
@@ -73,11 +74,9 @@ def diagnose_account():
                     "error": str(exc),
                 }
 
-        monthly_id = (os.getenv("DODO_CAREER_MONTHLY_PRODUCT_ID") or "").strip()
-        yearly_id = (os.getenv("DODO_CAREER_YEARLY_PRODUCT_ID") or "").strip()
         products = {
-            "monthly": _product_summary(monthly_id),
-            "yearly": _product_summary(yearly_id),
+            plan: _product_summary(pid)
+            for plan, pid in career_plans.products().items()
         }
 
         match = None
