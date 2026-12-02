@@ -1,0 +1,50 @@
+"""Text-based resume PDFs for Career Pro email delivery.
+
+The browser used to send a screenshot-style PDF (html2canvas), which applicant
+tracking systems cannot read. Here the builder's own print HTML is rendered by
+WeasyPrint, so every word in the PDF is real, selectable text.
+
+The HTML comes from the user's browser, so resource loading is locked down:
+only inline data: images and Google Fonts may be fetched. Local files and any
+other host are refused (no file:// reads, no requests into our network).
+"""
+from __future__ import annotations
+
+from urllib.parse import urlparse
+
+MAX_HTML_BYTES = 8 * 1024 * 1024
+MAX_PAGES = 6
+_ALLOWED_HOSTS = {"fonts.googleapis.com", "fonts.gstatic.com"}
+
+
+class ResumePdfError(ValueError):
+    pass
+
+
+def _safe_fetcher(url: str, *args, **kwargs):
+    """WeasyPrint skips (and logs) any resource this refuses; rendering continues."""
+    from weasyprint import default_url_fetcher
+
+    parsed = urlparse(url)
+    if parsed.scheme == "data":
+        return default_url_fetcher(url)
+    if parsed.scheme == "https" and parsed.hostname in _ALLOWED_HOSTS:
+        return default_url_fetcher(url, timeout=8)
+    raise ResumePdfError(f"Blocked resource: {parsed.scheme}://{parsed.hostname or ''}")
+
+
+def render_resume_pdf(html: str) -> bytes:
+    html = str(html or "")
+    if not html.strip():
+        raise ResumePdfError("Resume content is empty.")
+    if len(html.encode("utf-8")) > MAX_HTML_BYTES:
+        raise ResumePdfError("Your resume is too large to email. Try a smaller photo.")
+    try:
+        from weasyprint import HTML
+    except Exception as exc:  # pragma: no cover - missing system libraries
+        raise RuntimeError("Resume PDF rendering is not available right now.") from exc
+
+    document = HTML(string=html, base_url=None, url_fetcher=_safe_fetcher).render()
+    if len(document.pages) > MAX_PAGES:
+        raise ResumePdfError("Your resume is longer than 6 pages. Please shorten it before emailing.")
+    return document.write_pdf()

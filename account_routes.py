@@ -86,7 +86,7 @@ def current_account_user(required: bool = False) -> dict[str, Any] | None:
 def get_career_entitlement(user_id: str) -> dict[str, Any] | None:
     url, _, _ = _cfg()
     params = {
-        "select": "user_id,status,product_id,dodo_checkout_id,dodo_payment_id,purchased_at,updated_at",
+        "select": "user_id,status,product_id,plan,dodo_checkout_id,dodo_payment_id,purchased_at,access_ends_at,updated_at",
         "user_id": f"eq.{user_id}",
         "limit": "1",
     }
@@ -105,9 +105,27 @@ def get_career_entitlement(user_id: str) -> dict[str, Any] | None:
     return rows[0] if rows else None
 
 
+def entitlement_active(row: dict[str, Any] | None) -> bool:
+    """Active AND not past access_ends_at (a finished Starter pass or a
+    cancelled subscription whose paid period is over is no longer Pro)."""
+    if not row or row.get("status") != "active":
+        return False
+    ends = row.get("access_ends_at")
+    if ends:
+        from datetime import datetime, timezone
+        try:
+            end_dt = datetime.fromisoformat(str(ends).replace("Z", "+00:00"))
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=timezone.utc)
+            if end_dt <= datetime.now(timezone.utc):
+                return False
+        except ValueError:
+            pass
+    return True
+
+
 def user_has_career_pro(user_id: str) -> bool:
-    row = get_career_entitlement(user_id)
-    return bool(row and row.get("status") == "active")
+    return entitlement_active(get_career_entitlement(user_id))
 
 
 def grant_career_pro(
@@ -160,15 +178,22 @@ def _safe_session(payload: dict[str, Any]) -> dict[str, Any]:
 
 @account_bp.get("/health")
 def health():
+    """?deep=1 also checks that Supabase answers (a paused or unreachable project shows here)."""
     try:
-        _, _, service = _cfg()
-        return jsonify({
-            "status": "ok",
-            "auth_configured": True,
-            "database_configured": bool(service),
-        })
+        url, anon, service = _cfg()
     except RuntimeError:
         return jsonify({"status": "setup_required", "auth_configured": False, "database_configured": False})
+    out = {"status": "ok", "auth_configured": True, "database_configured": bool(service)}
+    if request.args.get("deep") == "1":
+        try:
+            r = requests.get(f"{url}/auth/v1/health", headers={"apikey": anon}, timeout=10)
+            out["supabase_reachable"] = r.ok
+            out["supabase_status"] = r.status_code
+            if not r.ok:
+                out["status"] = "degraded"
+        except requests.RequestException as exc:
+            out.update({"status": "degraded", "supabase_reachable": False, "supabase_error": exc.__class__.__name__})
+    return jsonify(out)
 
 
 @account_bp.post("/signup")
@@ -196,6 +221,8 @@ def signup():
         return jsonify({"success": True, "session": session, "needs_email_confirmation": needs_confirmation})
     except RuntimeError as exc:
         return jsonify({"success": False, "error": str(exc)}), 503
+    except requests.RequestException:
+        return jsonify({"success": False, "error": "Account service is temporarily unavailable. Please try again in a minute."}), 503
 
 
 @account_bp.post("/login")
@@ -220,6 +247,8 @@ def login():
         return jsonify({"success": True, "session": _safe_session(r.json())})
     except RuntimeError as exc:
         return jsonify({"success": False, "error": str(exc)}), 503
+    except requests.RequestException:
+        return jsonify({"success": False, "error": "Account service is temporarily unavailable. Please try again in a minute."}), 503
 
 
 @account_bp.post("/refresh")
@@ -241,6 +270,8 @@ def refresh():
         return jsonify({"success": True, "session": _safe_session(r.json())})
     except RuntimeError as exc:
         return jsonify({"success": False, "error": str(exc)}), 503
+    except requests.RequestException:
+        return jsonify({"success": False, "error": "Account service is temporarily unavailable. Please try again in a minute."}), 503
 
 
 @account_bp.get("/me")
@@ -252,7 +283,7 @@ def me():
             "success": True,
             "user": {"id": user.get("id"), "email": user.get("email")},
             "career_pro": {
-                "active": bool(entitlement and entitlement.get("status") == "active"),
+                "active": entitlement_active(entitlement),
                 "entitlement": entitlement,
             },
         })

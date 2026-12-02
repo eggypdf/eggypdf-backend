@@ -10,7 +10,7 @@ from flask import Blueprint, jsonify
 
 import career_plans
 import career_routes
-from account_routes import current_account_user, get_career_entitlement
+from account_routes import current_account_user, entitlement_active, get_career_entitlement
 from career_billing import wallet
 from career_reconcile_routes import _find_active_subscription_by_email
 
@@ -54,7 +54,7 @@ def diagnose_account():
         entitlement_summary = {
             "exists": bool(entitlement),
             "status": entitlement.get("status") if entitlement else None,
-            "active": bool(entitlement and entitlement.get("status") == "active"),
+            "active": entitlement_active(entitlement),
         }
 
         credit_summary = {"checked": False}

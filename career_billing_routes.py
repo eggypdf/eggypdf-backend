@@ -12,7 +12,7 @@ from flask import Blueprint, jsonify, request
 
 import career_plans
 import career_routes
-from account_routes import current_account_user, get_career_entitlement, grant_career_pro
+from account_routes import current_account_user, entitlement_active, get_career_entitlement, grant_career_pro
 from career_billing import _request, recent_events, redeem_creator_code, wallet
 
 billing_bp = Blueprint("billing", __name__, url_prefix="/api/billing")
@@ -104,7 +104,7 @@ def me():
     try:
         user = _user()
         entitlement = _entitlement_full(user["id"])
-        active = bool(entitlement and entitlement.get("status") == "active")
+        active = entitlement_active(entitlement)
 
         # Career Pro entitlement is authoritative. Credits are supplementary and
         # must not make /me fail or make a paid account render as Free.
@@ -288,7 +288,7 @@ def verify_checkout(identifier: str):
             subscription=subscription,
         )
         entitlement = _entitlement_full(user["id"])
-        active = bool(entitlement and entitlement.get("status") == "active")
+        active = entitlement_active(entitlement)
         credits = None
         if active:
             try:

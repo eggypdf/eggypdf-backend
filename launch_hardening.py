@@ -6,6 +6,7 @@ pre-marketing production behavior without rewriting the large app.py file.
 from __future__ import annotations
 
 import base64
+from html import escape as html_escape
 import json
 import os
 import re
@@ -208,22 +209,35 @@ def _career_email_resume():
         account_email = str(user.get("email") or "").strip().lower()
         recipient = str(body.get("recipient_email") or body.get("email") or account_email).strip().lower()
         pdf_base64 = str(body.get("pdf_base64") or "").strip()
+        resume_html = str(body.get("html") or "")
         filename = str(body.get("filename") or "EggyPDF_Resume.pdf").strip()
+        candidate = re.sub(r"[\r\n\t<>]+", " ", str(body.get("candidate_name") or "")).strip()[:80]
 
         if len(recipient) > 254 or not _EMAIL_RE.match(recipient):
             return jsonify({"success": False, "error": "Enter a valid recipient email address."}), 400
-        if not pdf_base64:
+        if not pdf_base64 and not resume_html.strip():
             return jsonify({"success": False, "error": "Resume PDF is required."}), 400
-        if pdf_base64.startswith("data:"):
-            pdf_base64 = pdf_base64.split(",", 1)[-1]
-        try:
-            decoded = base64.b64decode(pdf_base64, validate=True)
-        except Exception:
-            return jsonify({"success": False, "error": "The generated PDF could not be read."}), 400
+        if not _can_send_email(str(user.get("id") or account_email)):
+            return jsonify({"success": False, "error": "You have reached the limit of 10 resume emails per hour. Please try again later."}), 429
+
+        if resume_html.strip():
+            # Preferred: real text PDF that applicant tracking systems can read.
+            from resume_pdf import ResumePdfError, render_resume_pdf
+            try:
+                decoded = render_resume_pdf(resume_html)
+            except ResumePdfError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
+            pdf_base64 = base64.b64encode(decoded).decode("ascii")
+        else:
+            # Older frontends still upload an already-built PDF.
+            if pdf_base64.startswith("data:"):
+                pdf_base64 = pdf_base64.split(",", 1)[-1]
+            try:
+                decoded = base64.b64decode(pdf_base64, validate=True)
+            except Exception:
+                return jsonify({"success": False, "error": "The generated PDF could not be read."}), 400
         if len(decoded) > resume_routes._MAX_PDF_BYTES:
             return jsonify({"success": False, "error": "The generated resume is too large to email."}), 413
-        if not _can_send_email(str(user.get("id") or account_email)):
-            return jsonify({"success": False, "error": "Email limit reached. Please try again later."}), 429
 
         if not filename.lower().endswith(".pdf"):
             filename += ".pdf"
@@ -238,17 +252,18 @@ def _career_email_resume():
         payload: dict[str, Any] = {
             "sender": {"name": sender_name, "email": sender_email},
             "to": [{"email": recipient}],
-            "subject": "Resume sent via EggyPDF Career Pro",
+            "subject": (f"Resume of {candidate}" if candidate else "Resume attached") + " — sent via EggyPDF",
             "htmlContent": (
-                "<html><body style='font-family:Arial,sans-serif;color:#1a1a2e'>"
-                "<h2>Resume attached</h2>"
-                "<p>This resume was sent using EggyPDF Career Pro.</p>"
-                "<p>— EggyPDF</p></body></html>"
+                "<html><body style='font-family:Arial,sans-serif;color:#1a1a2e;line-height:1.5'>"
+                f"<p>Hello,</p><p>Please find attached the resume of <b>{html_escape(candidate) if candidate else 'the applicant'}</b>.</p>"
+                + (f"<p>To contact the applicant, simply reply to this email or write to {html_escape(account_email)}.</p>" if _EMAIL_RE.match(account_email) else "")
+                + "<p style='color:#6b7280;font-size:12px;margin-top:24px'>This resume was sent by the applicant using "
+                "EggyPDF Career Pro. EggyPDF does not review or verify resume content.</p></body></html>"
             ),
             "attachment": [{"content": pdf_base64, "name": filename}],
         }
         if _EMAIL_RE.match(account_email):
-            payload["replyTo"] = {"email": account_email, "name": "EggyPDF Career Pro user"}
+            payload["replyTo"] = {"email": account_email, "name": candidate or "EggyPDF Career Pro user"}
 
         response = requests.post(
             "https://api.brevo.com/v3/smtp/email",
