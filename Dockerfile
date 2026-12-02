@@ -22,4 +22,6 @@ ENV PORT=10000
 ENV PYTHONUNBUFFERED=1
 EXPOSE 10000
 
-CMD gunicorn wsgi:app --bind 0.0.0.0:$PORT --timeout 300 --workers 1 --preload
+# 4 threads: a slow conversion no longer blocks every other visitor (one request at a time before).
+# Heavy jobs (compression) keep their own one-at-a-time limit inside the app.
+CMD gunicorn wsgi:app --bind 0.0.0.0:$PORT --timeout 300 --workers 1 --threads 4 --worker-class gthread --preload

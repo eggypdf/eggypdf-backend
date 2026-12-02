@@ -102,6 +102,32 @@ def merge_pdf():
 
 
 # ─── 2. SPLIT PDF ───
+SPLIT_GS_THRESHOLD = 120 * 1024 * 1024
+
+
+def _split_pages_with_ghostscript(input_path, page_count, seconds=240):
+    """One file per page, fonts subset per page. Images are passed through unchanged."""
+    gs = shutil.which('gs')
+    if not gs:
+        return None
+    import tempfile
+    folder = tempfile.mkdtemp(dir=UPLOAD_FOLDER)
+    cmd = [gs, '-sDEVICE=pdfwrite', '-dSAFER', '-dNOPAUSE', '-dBATCH', '-dQUIET',
+           '-dAutoRotatePages=/None', '-dPassThroughJPEGImages=true', '-dPassThroughJPXImages=true',
+           '-dDownsampleColorImages=false', '-dDownsampleGrayImages=false', '-dDownsampleMonoImages=false',
+           '-dSubsetFonts=true', '-dCompressFonts=true', '-dDetectDuplicateImages=true',
+           '-sOutputFile=' + os.path.join(folder, 'p%05d.pdf'), input_path]
+    try:
+        result = subprocess.run(cmd, timeout=seconds, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        files = sorted(os.path.join(folder, n) for n in os.listdir(folder) if n.endswith('.pdf'))
+        if result.returncode != 0 or len(files) != page_count:
+            raise RuntimeError('ghostscript split incomplete')
+        return files
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        return None
+
+
 @app.route('/api/split', methods=['POST', 'OPTIONS'])
 def split_pdf():
     import pikepdf
@@ -163,12 +189,31 @@ def split_pdf():
                     archive.write(temp_pdf, 'split_pages.pdf')
                     cleanup(temp_pdf)
                 else:
-                    for index in selected:
-                        with pikepdf.Pdf.new() as result:
-                            result.pages.append(source.pages[index])
-                            result.save(temp_pdf)
-                        archive.write(temp_pdf, f'page_{index + 1}.pdf')
-                        cleanup(temp_pdf)
+                    # Books often embed one large font that every page shares; copying it into
+                    # every single-page file can turn a 10 MB book into gigabytes. Probe one page:
+                    # if the ZIP would be huge, let Ghostscript write the pages (it keeps only the
+                    # font glyphs each page uses).
+                    with pikepdf.Pdf.new() as probe:
+                        probe.pages.append(source.pages[selected[0]])
+                        probe.remove_unreferenced_resources()
+                        probe.save(temp_pdf)
+                    projected = os.path.getsize(temp_pdf) * len(selected)
+                    cleanup(temp_pdf)
+                    gs_pages = None
+                    if projected > SPLIT_GS_THRESHOLD and len(selected) > 1:
+                        gs_pages = _split_pages_with_ghostscript(input_path, page_count)
+                    if gs_pages:
+                        for index, page_file in enumerate(gs_pages):
+                            archive.write(page_file, f'page_{index + 1}.pdf')
+                        shutil.rmtree(os.path.dirname(gs_pages[0]), ignore_errors=True)
+                    else:
+                        for index in selected:
+                            with pikepdf.Pdf.new() as result:
+                                result.pages.append(source.pages[index])
+                                result.remove_unreferenced_resources()
+                                result.save(temp_pdf)
+                            archive.write(temp_pdf, f'page_{index + 1}.pdf')
+                            cleanup(temp_pdf)
 
         app.logger.info('split_pdf complete pages=%s selected=%s seconds=%.2f',
                         page_count, len(selected), time.monotonic() - started)
@@ -195,36 +240,135 @@ import threading, time
 # much faster Average resampling, which is what made big PDFs crawl before.
 # One smart mode, including legacy clients. A subprocess enforces the deadline
 # even when a PDF library stalls. Queue time is separately bounded.
-COMPRESS_BUDGET_SECONDS = max(5, min(30, int(os.environ.get('COMPRESS_BUDGET_SECONDS', '25'))))
+COMPRESS_BUDGET_SECONDS = max(5, min(40, int(os.environ.get('COMPRESS_BUDGET_SECONDS', '30'))))
+SMART_PASS_SECONDS = 8  # pypdf pass: only simple JPEG pages; quick to give up
 _COMPRESS_SLOTS = threading.BoundedSemaphore(1)
 COMPRESS_JOB_TTL_SECONDS = 15 * 60
 _compress_jobs = {}
 _compress_jobs_lock = threading.Lock()
+GS_BIN = shutil.which('gs')
+
+
+def _ghostscript_compress(src, dst, seconds):
+    """Full pdfwrite rebuild: handles every image type, masks, forms, CMYK,
+    JPEG2000 and owner-locked PDFs. Images go to 144 DPI; text stays vector."""
+    if not GS_BIN or seconds < 3:
+        return False
+    started = time.monotonic()
+    source = src
+    unlocked = None
+    try:
+        before = PdfReader(src, strict=False)
+        if before.is_encrypted:
+            # Owner-locked (no open password): unlock a temporary copy for Ghostscript.
+            import pikepdf
+            unlocked = make_output_path('pdf')
+            with pikepdf.open(src) as pdf:
+                pdf.save(unlocked)
+            source = unlocked
+            before = PdfReader(source, strict=False)
+        before_pages = len(before.pages)
+        before_words = set()
+        for page in before.pages[:3]:
+            before_words.update(w for w in (page.extract_text() or '').split() if len(w) > 2)
+    except Exception:
+        if unlocked:
+            cleanup(unlocked)
+        return False
+    try:
+        return _run_ghostscript(source, src, dst, seconds - (time.monotonic() - started),
+                                before_pages, before_words)
+    finally:
+        if unlocked:
+            cleanup(unlocked)
+
+
+def _run_ghostscript(source, original, dst, seconds, before_pages, before_words):
+    if seconds < 2:
+        return False
+    cmd = [GS_BIN, '-sDEVICE=pdfwrite', '-dCompatibilityLevel=1.6', '-dPDFSETTINGS=/ebook',
+           '-dSAFER', '-dNOPAUSE', '-dBATCH', '-dQUIET',
+           '-dDetectDuplicateImages=true', '-dCompressFonts=true', '-dSubsetFonts=true',
+           '-dDownsampleColorImages=true', '-dColorImageDownsampleType=/Average',
+           '-dColorImageResolution=144', '-dColorImageDownsampleThreshold=1.1',
+           '-dDownsampleGrayImages=true', '-dGrayImageDownsampleType=/Average',
+           '-dGrayImageResolution=144', '-dGrayImageDownsampleThreshold=1.1',
+           '-dDownsampleMonoImages=true', '-dMonoImageResolution=300',
+           '-dMonoImageDownsampleThreshold=1.1', '-dAutoRotatePages=/None',
+           '-sOutputFile=' + dst, source]
+    result = subprocess.run(cmd, timeout=seconds, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if getattr(result, 'returncode', 1) != 0 or not os.path.isfile(dst):
+        return False
+    err = result.stderr if isinstance(getattr(result, 'stderr', None), bytes) else b''
+    if b'No pages will be processed' in err or b"Couldn't initialise" in err:
+        return False
+    if not 0 < os.path.getsize(dst) < os.path.getsize(original):
+        return False
+    try:
+        after = PdfReader(dst, strict=False)
+        if len(after.pages) != before_pages:
+            return False
+        # Text must survive: nearly every word from the first pages must still be there.
+        if before_words:
+            after_words = set()
+            for page in after.pages[:3]:
+                after_words.update((page.extract_text() or '').split())
+            if len(before_words & after_words) < 0.9 * len(before_words):
+                return False
+    except Exception:
+        return False
+    return True
+
 
 def _compress_pdf_file(saved, level):
+    """Fast pypdf pass first, then Ghostscript; keep the smallest valid result."""
     import sys
-    out = make_output_path('pdf')
+    started = time.monotonic()
+    original = os.path.getsize(saved)
+    smart_out, gs_out = make_output_path('pdf'), make_output_path('pdf')
+    timed_out = crashed = False
+    best = None
     try:
-        result = subprocess.run(
-            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smart_compress.py'),
-             saved, out, str(max(1, COMPRESS_BUDGET_SECONDS - 2))],
-            timeout=COMPRESS_BUDGET_SECONDS, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        if result.returncode == 0 and os.path.isfile(out) and 0 < os.path.getsize(out) < os.path.getsize(saved):
-            return out, None, 200
-        cleanup(out)
-        if result.returncode == 2:
-            # Valid document, but no safe savings (including protected documents).
-            shutil.copy2(saved, out)
-            return out, None, 200
-        if isinstance(result.stderr, bytes) and result.stderr:
-            # The worker logs only the exception class, never document contents.
-            app.logger.warning("Smart compression worker: %s", result.stderr.decode('utf-8', errors='replace')[:120].strip())
-        return None, "Could not safely optimize this PDF. Try a smaller or unlocked document.", 422
-    except subprocess.TimeoutExpired:
-        cleanup(out)
-        return None, "Compression reached the processing time limit. Try a smaller PDF.", 504
+        try:
+            result = subprocess.run(
+                [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smart_compress.py'),
+                 saved, smart_out, str(max(1, SMART_PASS_SECONDS - 1))],
+                timeout=SMART_PASS_SECONDS, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if result.returncode == 0 and os.path.isfile(smart_out) and 0 < os.path.getsize(smart_out) < original:
+                best = smart_out
+            elif result.returncode not in (0, 2):
+                crashed = True
+                if isinstance(result.stderr, bytes) and result.stderr:
+                    # The worker logs only the exception class, never document contents.
+                    app.logger.warning("Smart compression worker: %s", result.stderr.decode('utf-8', errors='replace')[:120].strip())
+        except subprocess.TimeoutExpired:
+            timed_out = True
+
+        # Skip Ghostscript only when the quick pass already removed at least half.
+        if best is None or os.path.getsize(best) > original * 0.5:
+            remaining = COMPRESS_BUDGET_SECONDS - (time.monotonic() - started) - 1
+            try:
+                if _ghostscript_compress(saved, gs_out, remaining):
+                    timed_out = False
+                    if best is None or os.path.getsize(gs_out) < os.path.getsize(best):
+                        best = gs_out
+            except subprocess.TimeoutExpired:
+                timed_out = True
+
+        if best:
+            cleanup(*(p for p in (smart_out, gs_out) if p != best))
+            return best, None, 200
+        cleanup(smart_out, gs_out)
+        if timed_out:
+            return None, "Compression reached the processing time limit. Try a smaller PDF.", 504
+        if crashed:
+            return None, "Could not safely optimize this PDF. Try a smaller or unlocked document.", 422
+        # Valid document, but no safe savings: return it unchanged.
+        out = make_output_path('pdf')
+        shutil.copy2(saved, out)
+        return out, None, 200
     except Exception:
-        cleanup(out)
+        cleanup(smart_out, gs_out)
         return None, "Compression failed. Please retry.", 500
 
 
@@ -442,6 +586,33 @@ def pdf_to_word():
     )
 
 
+_OFFICE_LOCK = threading.Lock()
+_OFFICE_PROFILE = os.path.join(tempfile.gettempdir(), 'eggy_lo_profile')  # reused: first start is slow
+
+
+def _office_to_pdf(saved, out, timeout=120):
+    """LibreOffice conversion. One at a time with a private profile folder, so two visitors
+    converting at once cannot break each other's conversion."""
+    workdir = tempfile.mkdtemp(prefix='lo_out_')
+    try:
+        with _OFFICE_LOCK:
+            for cmd in ('libreoffice', 'soffice'):
+                exe = shutil.which(cmd)
+                if not exe:
+                    continue
+                result = subprocess.run([
+                    exe, '--headless', '--norestore', '-env:UserInstallation=file://' + _OFFICE_PROFILE,
+                    '--convert-to', 'pdf', '--outdir', workdir, saved
+                ], capture_output=True, timeout=timeout)
+                expected = os.path.join(workdir, os.path.splitext(os.path.basename(saved))[0] + '.pdf')
+                if result.returncode == 0 and os.path.exists(expected) and os.path.getsize(expected) > 0:
+                    shutil.move(expected, out)
+                    return True
+        return False
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 # ─── 5. WORD TO PDF ───
 @app.route('/api/word-to-pdf', methods=['POST', 'OPTIONS'])
 def word_to_pdf():
@@ -455,18 +626,7 @@ def word_to_pdf():
     out = make_output_path('pdf')
 
     try:
-        for cmd in ['libreoffice', 'soffice']:
-            result = subprocess.run([
-                cmd, '--headless', '--convert-to', 'pdf',
-                '--outdir', OUTPUT_FOLDER, saved
-            ], capture_output=True, timeout=90)
-            expected = os.path.join(
-                OUTPUT_FOLDER,
-                os.path.splitext(os.path.basename(saved))[0] + '.pdf'
-            )
-            if result.returncode == 0 and os.path.exists(expected):
-                shutil.move(expected, out)
-                break
+        _office_to_pdf(saved, out, timeout=90)
     except Exception as e:
         cleanup(saved, out)
         return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
@@ -479,6 +639,41 @@ def word_to_pdf():
     return send_temp_file(out, as_attachment=True, download_name='converted.pdf', mimetype='application/pdf')
 
 # ─── 6. JPG TO PDF ───
+def _images_to_pdf(paths, out):
+    """Images -> one PDF, one image per page. JPEGs are embedded as-is (no quality loss,
+    low memory); other images are flattened onto white (no black backgrounds from
+    transparency) and phone photos are turned upright using their EXIF orientation."""
+    import img2pdf
+    from PIL import ImageOps
+    parts = []
+    for path in paths:
+        with Image.open(path) as img:
+            fmt = (img.format or '').upper()
+            oriented = ImageOps.exif_transpose(img)
+            rotated = oriented is not img
+            if fmt == 'JPEG' and not rotated and img.mode in ('RGB', 'L', 'CMYK'):
+                with open(path, 'rb') as fh:
+                    parts.append(fh.read())
+                continue
+            frame = oriented
+            if frame.mode in ('RGBA', 'LA', 'P', 'PA') or 'transparency' in frame.info:
+                rgba = frame.convert('RGBA')
+                flat = Image.new('RGB', rgba.size, (255, 255, 255))
+                flat.paste(rgba, mask=rgba.split()[-1])
+                frame = flat
+            elif frame.mode not in ('RGB', 'L'):
+                frame = frame.convert('RGB')
+            buf = io.BytesIO()
+            if fmt == 'JPEG':
+                frame.save(buf, 'JPEG', quality=95)
+            else:
+                frame.save(buf, 'PNG', optimize=False, compress_level=6)
+            parts.append(buf.getvalue())
+    with open(out, 'wb') as fh:
+        fh.write(img2pdf.convert(parts))
+    return out
+
+
 @app.route('/api/jpg-to-pdf', methods=['POST', 'OPTIONS'])
 def jpg_to_pdf():
     files = request.files.getlist('files')
@@ -494,14 +689,8 @@ def jpg_to_pdf():
             path = os.path.join(UPLOAD_FOLDER, f"{uuid.uuid4().hex}_{secure_filename(f.filename)}")
             f.save(path)
             saved_paths.append(path)
-            img = Image.open(path).convert('RGB')
-            images.append(img)
 
-        out = make_output_path('pdf')
-        if len(images) == 1:
-            images[0].save(out, 'PDF', resolution=100.0)
-        else:
-            images[0].save(out, 'PDF', resolution=100.0, save_all=True, append_images=images[1:])
+        out = _images_to_pdf(saved_paths, make_output_path('pdf'))
     except Exception as e:
         cleanup(*saved_paths)
         return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
@@ -512,6 +701,33 @@ def jpg_to_pdf():
 
 
 # ─── 7. ADD WATERMARK ───
+def _stamp_pages(saved, draw):
+    """Draw an overlay on every page (pypdf 7 compatible).
+    draw(canvas, width, height, index) paints in the page's visible orientation."""
+    from reportlab.pdfgen import canvas as rl_canvas
+    from pypdf import Transformation
+    reader = PdfReader(saved)
+    if reader.is_encrypted and not reader.decrypt(''):
+        raise ValueError('this PDF is password-protected. Unlock it first with the Unlock PDF tool.')
+    writer = PdfWriter(clone_from=reader)
+    for i, page in enumerate(writer.pages):
+        if page.get('/Rotate', 0) % 360:
+            page.transfer_rotation_to_content()  # visible orientation == user space
+        box = page.mediabox
+        w, h = float(box.width), float(box.height)
+        buf = io.BytesIO()
+        c = rl_canvas.Canvas(buf, pagesize=(w, h))
+        draw(c, w, h, i)
+        c.save()
+        buf.seek(0)
+        overlay = PdfReader(buf).pages[0]
+        page.merge_transformed_page(overlay, Transformation().translate(float(box.left), float(box.bottom)))
+    out = make_output_path('pdf')
+    with open(out, 'wb') as fh:
+        writer.write(fh)
+    return out
+
+
 @app.route('/api/watermark', methods=['POST', 'OPTIONS'])
 def add_watermark():
     f = request.files.get('file')
@@ -525,34 +741,17 @@ def add_watermark():
     f.save(saved)
 
     try:
-        from reportlab.pdfgen import canvas as rl_canvas
+        label = text.strip()[:180]
 
-        reader = PdfReader(saved)
-        writer = PdfWriter()
-
-        for page in reader.pages:
-            w = float(page.mediabox.width)
-            h = float(page.mediabox.height)
-            overlay_buf = io.BytesIO()
-            c = rl_canvas.Canvas(overlay_buf, pagesize=(w, h))
+        def draw(c, w, h, i):
             font_size = max(24, min(52, min(w, h) / 11))
             c.setFont("Helvetica-Bold", font_size)
             c.setFillColorRGB(0.62, 0.62, 0.62, alpha=0.32)
-            c.saveState()
             c.translate(w / 2, h / 2)
             c.rotate(45)
-            c.drawCentredString(0, 0, text.strip()[:180])
-            c.restoreState()
-            c.save()
-            overlay_buf.seek(0)
+            c.drawCentredString(0, 0, label)
 
-            overlay_page = PdfReader(overlay_buf).pages[0]
-            page.merge_page(overlay_page)
-            writer.add_page(page)
-
-        out = make_output_path('pdf')
-        with open(out, 'wb') as fh:
-            writer.write(fh)
+        out = _stamp_pages(saved, draw)
     except Exception as e:
         cleanup(saved, locals().get('out'))
         return jsonify({"error": f"Watermark failed: {str(e)}"}), 500
@@ -708,15 +907,8 @@ def png_to_pdf():
                                f"{uuid.uuid4().hex}_{secure_filename(f.filename)}")
             f.save(path)
             saved_paths.append(path)
-            img = Image.open(path).convert('RGB')
-            images.append(img)
 
-        out = make_output_path('pdf')
-        if len(images) == 1:
-            images[0].save(out, 'PDF', resolution=150.0)
-        else:
-            images[0].save(out, 'PDF', resolution=150.0,
-                          save_all=True, append_images=images[1:])
+        out = _images_to_pdf(saved_paths, make_output_path('pdf'))
     except Exception as e:
         cleanup(*saved_paths)
         return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
@@ -924,44 +1116,31 @@ def add_page_numbers():
         return jsonify({"error": "Please upload a valid PDF file."}), 400
 
     position   = request.form.get('position', 'bottom-center')
-    start_from = int(request.form.get('start_from', 1))
-    font_size  = int(request.form.get('font_size', 12))
-    prefix     = request.form.get('prefix', '')
+    try:
+        start_from = int(request.form.get('start_from') or 1)
+        font_size  = max(6, min(48, int(request.form.get('font_size') or 12)))
+    except ValueError:
+        return jsonify({"error": "Start number must be a whole number."}), 400
+    prefix     = (request.form.get('prefix') or '')[:40]
+    if prefix and not prefix[-1].isspace() and prefix[-1] not in '-#:/(':
+        prefix += ' '  # "Page" -> "Page 1"
 
     saved = os.path.join(UPLOAD_FOLDER, f"{uuid.uuid4().hex}.pdf")
     f.save(saved)
 
     try:
-        from reportlab.pdfgen import canvas as rl_canvas
-        from reportlab.lib.pagesizes import A4
+        margin = 28
 
-        reader  = PdfReader(saved)
-        writer  = PdfWriter()
-        total   = len(reader.pages)
-
-        for i, page in enumerate(reader.pages):
-            w = float(page.mediabox.width)
-            h = float(page.mediabox.height)
-
-            # Build a single-page overlay with the page number
-            overlay_buf = io.BytesIO()
-            c = rl_canvas.Canvas(overlay_buf, pagesize=(w, h))
+        def draw(c, w, h, i):
             c.setFont("Helvetica", font_size)
             c.setFillColorRGB(0.3, 0.3, 0.3)
-
             label = f"{prefix}{i + start_from}"
-
-            margin = 28
             pos_map = {
-                'bottom-center': (w / 2,       margin),
-                'bottom-left':   (margin,       margin),
-                'bottom-right':  (w - margin,   margin),
-                'top-center':    (w / 2,       h - margin),
-                'top-left':      (margin,       h - margin),
-                'top-right':     (w - margin,  h - margin),
+                'bottom-center': (w / 2, margin), 'bottom-left': (margin, margin),
+                'bottom-right': (w - margin, margin), 'top-center': (w / 2, h - margin),
+                'top-left': (margin, h - margin), 'top-right': (w - margin, h - margin),
             }
             x, y = pos_map.get(position, (w / 2, margin))
-
             if 'center' in position:
                 c.drawCentredString(x, y, label)
             elif 'right' in position:
@@ -969,16 +1148,7 @@ def add_page_numbers():
             else:
                 c.drawString(x, y, label)
 
-            c.save()
-            overlay_buf.seek(0)
-
-            overlay_page = PdfReader(overlay_buf).pages[0]
-            page.merge_page(overlay_page)
-            writer.add_page(page)
-
-        out = make_output_path('pdf')
-        with open(out, 'wb') as fh:
-            writer.write(fh)
+        out = _stamp_pages(saved, draw)
 
     except Exception as e:
         cleanup(saved)
@@ -1053,18 +1223,7 @@ def ppt_to_pdf():
     out = make_output_path('pdf')
 
     try:
-        for cmd in ['libreoffice', 'soffice']:
-            result = subprocess.run([
-                cmd, '--headless', '--convert-to', 'pdf',
-                '--outdir', OUTPUT_FOLDER, saved
-            ], capture_output=True, timeout=120)
-            expected = os.path.join(
-                OUTPUT_FOLDER,
-                os.path.splitext(os.path.basename(saved))[0] + '.pdf'
-            )
-            if result.returncode == 0 and os.path.exists(expected):
-                shutil.move(expected, out)
-                break
+        _office_to_pdf(saved, out, timeout=120)
     except Exception as e:
         cleanup(saved, out)
         return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
@@ -1089,18 +1248,7 @@ def excel_to_pdf():
     out   = make_output_path('pdf')
 
     try:
-        for cmd in ['libreoffice', 'soffice']:
-            result = subprocess.run([
-                cmd, '--headless', '--convert-to', 'pdf',
-                '--outdir', OUTPUT_FOLDER, saved
-            ], capture_output=True, timeout=120)
-            expected = os.path.join(
-                OUTPUT_FOLDER,
-                os.path.splitext(os.path.basename(saved))[0] + '.pdf'
-            )
-            if os.path.exists(expected):
-                shutil.move(expected, out)
-                break
+        _office_to_pdf(saved, out, timeout=120)
     except Exception as e:
         cleanup(saved)
         return jsonify({"error": f"Conversion failed: {str(e)}"}), 500

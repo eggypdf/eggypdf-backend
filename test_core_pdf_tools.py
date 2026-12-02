@@ -64,6 +64,38 @@ class CorePdfToolRegressionTests(unittest.TestCase):
         self.assertEqual(output.pages[0].extract_text(), PdfReader(io.BytesIO(original)).pages[0].extract_text())
         self.assertLess(len(response.data), len(original) * 0.8)
 
+    @unittest.skipUnless(app_module.GS_BIN, "Ghostscript not installed")
+    def test_ghostscript_handles_images_smart_pass_skips(self):
+        """Transparent PNG images (SMask) and owner-locked files used to come back unchanged."""
+        from pypdf import PdfReader, PdfWriter
+        from reportlab.lib.utils import ImageReader
+        import random
+        rng = random.Random(7)
+        image = Image.frombytes("RGBA", (1800, 1800), rng.randbytes(1800 * 1800 * 4))
+        png = io.BytesIO()
+        image.save(png, format="PNG")
+        png.seek(0)
+        doc = io.BytesIO()
+        c = canvas.Canvas(doc, pagesize=(400, 400))
+        c.drawImage(ImageReader(png), 0, 0, width=400, height=400, mask="auto")
+        c.drawString(40, 340, "Text must survive")
+        c.save()
+        plain = doc.getvalue()
+        locked = io.BytesIO()
+        writer = PdfWriter(clone_from=PdfReader(io.BytesIO(plain)))
+        writer.encrypt(user_password="", owner_password="owner", algorithm="AES-128")
+        writer.write(locked)
+        for name, original in (("transparent.pdf", plain), ("locked.pdf", locked.getvalue())):
+            with self.subTest(name=name):
+                response = self.client.post("/api/compress",
+                    data={"file": (io.BytesIO(original), name), "level": "smart"},
+                    content_type="multipart/form-data")
+                self.assertEqual(response.status_code, 200, response.data[:200])
+                output = PdfReader(io.BytesIO(response.data))
+                self.assertEqual(len(output.pages), 1)
+                self.assertIn("Text must survive", output.pages[0].extract_text())
+                self.assertLess(len(response.data), len(original) * 0.5)
+
     def test_compress_timeout_returns_prompt_error(self):
         with mock.patch.object(app_module.subprocess, "run",
                                side_effect=app_module.subprocess.TimeoutExpired(cmd="worker", timeout=25)):
@@ -155,3 +187,77 @@ class CorePdfToolRegressionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ToolsAuditRegressionTests(unittest.TestCase):
+    """Bugs found in the December 2026 manual tool audit."""
+
+    def setUp(self):
+        app_module.app.config["TESTING"] = True
+        self.client = app_module.app.test_client()
+
+    def _pdf(self, pages=3, rotate=0):
+        buf = io.BytesIO()
+        c = canvas.Canvas(buf, pagesize=(595, 842))
+        for i in range(pages):
+            c.drawString(72, 760, f"Audit page {i + 1}")
+            c.showPage()
+        c.save()
+        if not rotate:
+            return buf.getvalue()
+        from pypdf import PdfReader, PdfWriter
+        w = PdfWriter(clone_from=PdfReader(io.BytesIO(buf.getvalue())))
+        for p in w.pages:
+            p.rotate(rotate)
+        out = io.BytesIO()
+        w.write(out)
+        return out.getvalue()
+
+    def _post(self, route, data):
+        return self.client.post(route, data=data, content_type="multipart/form-data")
+
+    def test_watermark_and_page_numbers_work_on_pypdf_7(self):
+        from pypdf import PdfReader
+        for rotate in (0, 90):
+            r = self._post("/api/watermark", {"file": (io.BytesIO(self._pdf(rotate=rotate)), "a.pdf"), "text": "DRAFT"})
+            self.assertEqual(r.status_code, 200, r.data[:200])
+            self.assertIn("DRAFT", PdfReader(io.BytesIO(r.data)).pages[0].extract_text())
+            r = self._post("/api/page-numbers", {"file": (io.BytesIO(self._pdf(rotate=rotate)), "a.pdf"),
+                                                 "prefix": "Page", "start_from": "1", "position": "bottom-center"})
+            self.assertEqual(r.status_code, 200, r.data[:200])
+            texts = [p.extract_text() for p in PdfReader(io.BytesIO(r.data)).pages]
+            self.assertIn("Page 1", texts[0])
+            self.assertIn("Page 3", texts[2])
+
+    def test_page_numbers_rejects_bad_start(self):
+        r = self._post("/api/page-numbers", {"file": (io.BytesIO(self._pdf()), "a.pdf"), "start_from": "abc"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_transparent_png_gets_white_background(self):
+        img = Image.new("RGBA", (400, 300), (0, 0, 0, 0))
+        img.paste((10, 120, 200, 255), (100, 100, 300, 200))
+        png = io.BytesIO()
+        img.save(png, "PNG")
+        for route in ("/api/png-to-pdf", "/api/jpg-to-pdf"):
+            r = self._post(route, {"files": (io.BytesIO(png.getvalue()), "t.png")})
+            self.assertEqual(r.status_code, 200, r.data[:200])
+            import pikepdf
+            with pikepdf.open(io.BytesIO(r.data)) as pdf:
+                image = next(iter(pdf.pages[0].images.values()))
+                pil = pikepdf.PdfImage(image).as_pil_image().convert("RGB")
+                self.assertEqual(pil.getpixel((5, 5)), (255, 255, 255))
+
+    def test_split_drops_unused_shared_resources(self):
+        import pikepdf, zipfile
+        pdf = pikepdf.open(io.BytesIO(self._pdf(pages=20)))
+        blob = pdf.make_stream(os.urandom(512 * 1024))
+        font = pdf.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1,
+                                                    BaseFont=pikepdf.Name.Helvetica, Junk=blob))
+        for page in pdf.pages:
+            page.Resources.Font["/FUnused"] = font
+        src = io.BytesIO()
+        pdf.save(src)
+        r = self._post("/api/split", {"file": (io.BytesIO(src.getvalue()), "b.pdf"), "type": "all"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(zipfile.ZipFile(io.BytesIO(r.data)).namelist()), 20)
+        self.assertLess(len(r.data), 2 * 1024 * 1024)  # was 20 x 512 KB before
