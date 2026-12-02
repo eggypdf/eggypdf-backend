@@ -14,6 +14,148 @@ from career_engine import analyze_resume
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 
 
+MIN_GOOD_CHARS = 200
+OCR_MAX_PAGES = 4
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def _text_quality(text: str) -> float:
+    """Share of non-space characters that are letters/digits (garbage fonts score low)."""
+    chars = [c for c in (text or "") if not c.isspace()]
+    if not chars:
+        return 0.0
+    good = sum(1 for c in chars if c.isalnum() or c in ".,;:@+-()/&'%|#")
+    return good / len(chars)
+
+
+def _usable(text: str) -> bool:
+    return len((text or "").strip()) >= MIN_GOOD_CHARS and _text_quality(text) >= 0.75
+
+
+def _pdf_text_pypdf(raw: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+        return "\n\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(raw)).pages).strip()
+    except Exception:
+        return ""
+
+
+def _pdf_text_mupdf(raw: bytes) -> str:
+    try:
+        try:
+            import pymupdf as fitz  # PyMuPDF >= 1.24
+        except ImportError:
+            import fitz
+        with fitz.open(stream=raw, filetype="pdf") as doc:
+            return "\n\n".join(page.get_text("text", sort=True) for page in doc).strip()
+    except Exception:
+        return ""
+
+
+def _tesseract(image_path: str) -> str:
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["tesseract", image_path, "stdout", "-l", "eng", "--psm", "3"],
+            capture_output=True, timeout=45, check=False,
+        )
+        return out.stdout.decode("utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _ocr_pdf(raw: bytes) -> str:
+    """OCR for image-only PDFs (scans, phone photos, canvas-exported CVs)."""
+    import glob
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "in.pdf")
+        with open(src, "wb") as fh:
+            fh.write(raw)
+        try:
+            subprocess.run(
+                ["pdftoppm", "-r", "220", "-gray", "-png", "-f", "1", "-l", str(OCR_MAX_PAGES), src, os.path.join(tmp, "p")],
+                capture_output=True, timeout=60, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        pages = sorted(glob.glob(os.path.join(tmp, "p*.png")))
+        return "\n\n".join(_tesseract(pg).strip() for pg in pages).strip()
+
+
+def _ocr_image(raw: bytes) -> str:
+    import tempfile
+    from PIL import Image, ImageOps
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("L")
+        except Exception:
+            raise ValueError("This image could not be opened. Upload a JPG or PNG photo of your resume.")
+        if max(img.size) < 1600:  # small phone screenshots OCR better when upscaled
+            scale = 1600 / max(img.size)
+            img = img.resize((round(img.width * scale), round(img.height * scale)))
+        path = os.path.join(tmp, "img.png")
+        img.save(path)
+        return _tesseract(path).strip()
+
+
+def _docx_text(raw: bytes) -> str:
+    """All visible text, including text boxes, tables, headers and footers.
+
+    python-docx's ``paragraphs`` misses text boxes, which many Canva/Word CV
+    templates use for the whole layout.
+    """
+    from docx import Document
+    from docx.oxml.ns import qn
+
+    d = Document(io.BytesIO(raw))
+    fallback_tag = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+
+    def lines_from(root):
+        out = []
+        for p in root.iter(qn("w:p")):
+            parent, skip = p.getparent(), False
+            while parent is not None:  # skip duplicate legacy copies of text boxes
+                if parent.tag == fallback_tag:
+                    skip = True
+                    break
+                parent = parent.getparent()
+            if skip:
+                continue
+            own = []
+            for t in p.iter(qn("w:t")):
+                anc = t.getparent()
+                while anc is not None and anc.tag != qn("w:p"):
+                    anc = anc.getparent()
+                if anc is p:  # text of nested text-box paragraphs is read on its own
+                    own.append(t.text or "")
+            line = "".join(own).strip()
+            if line:
+                out.append(line)
+        return out
+
+    parts = []
+    for section in d.sections:
+        for hdr in (section.header, section.first_page_header):
+            try:
+                parts.extend(lines_from(hdr._element))
+            except Exception:
+                pass
+    parts.extend(lines_from(d.element.body))
+    for section in d.sections:
+        try:
+            parts.extend(lines_from(section.footer._element))
+        except Exception:
+            pass
+    seen, unique = set(), []
+    for line in parts:  # headers repeat per section
+        if line not in seen:
+            seen.add(line)
+            unique.append(line)
+    return "\n".join(unique).strip()
+
+
 def extract_resume_upload(f):
     name = (f.filename or "").lower()
     raw = f.read(MAX_UPLOAD_BYTES + 1)
@@ -22,26 +164,37 @@ def extract_resume_upload(f):
     if len(raw) > MAX_UPLOAD_BYTES:
         raise ValueError("Resume file is too large. Please keep it under 8 MB.")
 
-    if name.endswith(".pdf"):
-        from pypdf import PdfReader
-        text = "\n\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(raw)).pages).strip()
+    if name.endswith(".pdf") or raw[:5] == b"%PDF-":
+        text = _pdf_text_pypdf(raw)
+        if not _usable(text):
+            alt = _pdf_text_mupdf(raw)
+            if len(alt.strip()) > len(text.strip()) or _text_quality(alt) > _text_quality(text):
+                text = alt
+        if not _usable(text):
+            ocr = _ocr_pdf(raw)
+            if len(ocr.strip()) > len(text.strip()):
+                text = ocr
     elif name.endswith(".docx"):
-        from docx import Document
-        d = Document(io.BytesIO(raw))
-        parts = [p.text.strip() for p in d.paragraphs if p.text.strip()]
-        for table in d.tables:
-            for row in table.rows:
-                line = " | ".join(c.text.strip() for c in row.cells if c.text.strip())
-                if line:
-                    parts.append(line)
-        text = "\n".join(parts).strip()
+        try:
+            text = _docx_text(raw)
+        except Exception:
+            raise ValueError("This DOCX file could not be opened. Save it again from Word or upload a PDF.")
     elif name.endswith(".txt"):
         text = raw.decode("utf-8", errors="replace").strip()
+    elif name.endswith(IMAGE_EXTS):
+        text = _ocr_image(raw)
+    elif name.endswith(".doc"):
+        raise ValueError("Old .doc files are not supported. Save it as DOCX or PDF and upload again.")
     else:
-        raise ValueError("Please upload a PDF, DOCX, or TXT resume.")
+        raise ValueError("Please upload a PDF, DOCX, TXT, JPG or PNG resume.")
 
-    if len(text) < 40:
-        raise ValueError("We couldn't extract enough readable text. If this is a scanned PDF, upload a text-based PDF or DOCX instead.")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) < 40 or _text_quality(text) < 0.5:
+        raise ValueError(
+            "We couldn't read text from this file, even with scanning. Make sure the resume is clear and "
+            "not password-protected, or paste the text in the box below."
+        )
     return text
 
 
