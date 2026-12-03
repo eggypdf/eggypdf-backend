@@ -8,7 +8,10 @@ is told to copy, never invent. If the AI is unavailable, contact details are
 still filled from simple pattern matching so the user is never left with
 nothing.
 
-Free and sign-in-free, limited per IP address to keep AI costs predictable.
+Limits (AI costs money):
+* Career Pro users (signed in, active plan): 8 imports per hour per account.
+* Everyone else: 1 import per 24 hours per IP address / account.
+Counters live in memory, so they reset when the server restarts.
 """
 from __future__ import annotations
 
@@ -27,7 +30,9 @@ from career_v2 import extract_resume_upload
 resume_import_bp = Blueprint("resume_import", __name__, url_prefix="/api/resume")
 
 MAX_TEXT_CHARS = 14000
-LIMIT_PER_HOUR = 8
+PRO_LIMIT, PRO_WINDOW = 8, 3600          # Career Pro: 8 per hour
+FREE_LIMIT, FREE_WINDOW = 1, 24 * 3600   # free: 1 per 24 hours
+LIMIT_PER_HOUR = PRO_LIMIT               # kept for older imports of this name
 _hits: dict[str, deque] = defaultdict(deque)
 _lock = threading.Lock()
 
@@ -64,16 +69,31 @@ def _client_ip() -> str:
     return fwd or (request.remote_addr or "unknown")
 
 
-def _allowed(key: str) -> bool:
+def _allowed(keys: list[str], limit: int, window: int) -> bool:
+    """All keys must be under the limit; one hit is then recorded on each."""
     now = time.time()
     with _lock:
-        q = _hits[key]
-        while q and now - q[0] > 3600:
-            q.popleft()
-        if len(q) >= LIMIT_PER_HOUR:
-            return False
-        q.append(now)
+        for key in keys:
+            q = _hits[key]
+            while q and now - q[0] > window:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+        for key in keys:
+            _hits[key].append(now)
         return True
+
+
+def _viewer() -> tuple[str | None, bool]:
+    """(user id or None, has Career Pro). Never fails the request."""
+    try:
+        from account_routes import current_account_user, user_has_career_pro
+        user = current_account_user(required=False)
+        if not user or not user.get("id"):
+            return None, False
+        return str(user["id"]), bool(user_has_career_pro(str(user["id"])))
+    except Exception:
+        return None, False
 
 
 def _clean_str(value, limit: int = 160) -> str:
@@ -175,8 +195,18 @@ def import_resume():
     f = request.files.get("resume")
     if not f or not f.filename:
         return jsonify({"success": False, "error": "Choose your CV file to import."}), 400
-    if not _allowed(_client_ip()):
-        return jsonify({"success": False, "error": "You've imported several CVs in the last hour. Please try again later."}), 429
+    user_id, is_pro = _viewer()
+    if is_pro:
+        if not _allowed([f"pro:{user_id}"], PRO_LIMIT, PRO_WINDOW):
+            return jsonify({"success": False, "error": "You've imported 8 CVs in the last hour. Please try again a little later."}), 429
+    else:
+        keys = [f"ip:{_client_ip()}"] + ([f"user:{user_id}"] if user_id else [])
+        if not _allowed(keys, FREE_LIMIT, FREE_WINDOW):
+            return jsonify({
+                "success": False,
+                "upgrade": True,
+                "error": "Free accounts can import 1 CV per day. Get Career Pro to import up to 8 CVs an hour, or fill in the builder by hand.",
+            }), 429
     try:
         text = extract_resume_upload(f)
     except ValueError as exc:
