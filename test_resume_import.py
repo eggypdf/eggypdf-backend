@@ -71,12 +71,27 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(cv["email"], "sample@example.com")
         self.assertIn("971", cv["phone"])
 
+    @patch("resume_import._viewer", return_value=(None, False))
     @patch("resume_import.career_ai._gemini_key", return_value="")
-    def test_rate_limit_per_ip(self, _key):
-        for _ in range(resume_import.LIMIT_PER_HOUR):
-            self.assertEqual(self._post(ip="2.2.2.2").status_code, 200)
-        self.assertEqual(self._post(ip="2.2.2.2").status_code, 429)
+    def test_free_users_get_one_import_per_day(self, _key, _viewer):
+        self.assertEqual(self._post(ip="2.2.2.2").status_code, 200)
+        r = self._post(ip="2.2.2.2")
+        self.assertEqual(r.status_code, 429)
+        self.assertTrue(r.get_json()["upgrade"])
         self.assertEqual(self._post(ip="3.3.3.3").status_code, 200)
+
+    @patch("resume_import._viewer", return_value=("free-user", False))
+    @patch("resume_import.career_ai._gemini_key", return_value="")
+    def test_free_account_limit_follows_the_account_across_networks(self, _key, _viewer):
+        self.assertEqual(self._post(ip="4.4.4.4").status_code, 200)
+        self.assertEqual(self._post(ip="5.5.5.5").status_code, 429)
+
+    @patch("resume_import._viewer", return_value=("pro-user", True))
+    @patch("resume_import.career_ai._gemini_key", return_value="")
+    def test_career_pro_gets_eight_per_hour(self, _key, _viewer):
+        for _ in range(resume_import.PRO_LIMIT):
+            self.assertEqual(self._post(ip="6.6.6.6").status_code, 200)
+        self.assertEqual(self._post(ip="6.6.6.6").status_code, 429)
 
     def test_missing_file(self):
         r = self.client.post("/api/resume/import", data={}, content_type="multipart/form-data")
