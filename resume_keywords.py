@@ -148,13 +148,13 @@ def job_keywords():
     body = request.get_json(silent=True) or {}
     text = str(body.get("job_description") or "").strip()
     if len(text) < MIN_CHARS:
-        return jsonify({"success": False, "error": "Paste the full job advert (at least a few lines)."}), 400
+        return jsonify({"success": False, "error": "Paste the full job advertisement (at least a few lines)."}), 400
     if not _allowed(_client_ip()):
-        return jsonify({"success": False, "error": "You've checked many job adverts in the last hour. Please try again later."}), 429
+        return jsonify({"success": False, "error": "You've checked many job advertisements in the last hour. Please try again later."}), 429
     try:
         result, partial = ai_keywords(text), False
     except RuntimeError:
         result, partial = basic_keywords(text), True
     if not result["keywords"]:
-        return jsonify({"success": False, "error": "We couldn't find clear requirements in this advert."}), 422
+        return jsonify({"success": False, "error": "We couldn't find clear requirements in this job advertisement."}), 422
     return jsonify({"success": True, "partial": partial, **result})
