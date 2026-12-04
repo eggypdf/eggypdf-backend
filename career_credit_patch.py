@@ -17,6 +17,7 @@ COSTS = {
     "career.tailor": (100, "job_tailoring"),
     "career.letter": (50, "cover_letter"),
     "career.pro_regenerate_section": (20, "section_regeneration"),
+    "resume_bullets.rewrite_bullets": (10, "bullet_writer"),
 }
 
 

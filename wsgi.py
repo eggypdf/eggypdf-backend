@@ -13,6 +13,7 @@ from career_webhook_routes import webhook_bp
 from resume_routes import resume_bp
 from resume_import import resume_import_bp
 from resume_keywords import resume_keywords_bp
+from resume_bullets import resume_bullets_bp
 from career_security_patch import install as install_career_security
 from career_credit_patch import install as install_credit_enforcement
 from career_ai_resilience import install as install_optimizer_resilience
@@ -34,6 +35,7 @@ app.register_blueprint(webhook_bp)
 app.register_blueprint(resume_bp)
 app.register_blueprint(resume_import_bp)
 app.register_blueprint(resume_keywords_bp)
+app.register_blueprint(resume_bullets_bp)
 install_credit_enforcement(app)
 install_launch_hardening(app)
 
