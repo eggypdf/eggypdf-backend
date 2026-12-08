@@ -19,6 +19,17 @@ from typing import Any
 import requests
 from flask import jsonify, request
 
+import usage_limits
+
+# Resume Builder AI rounds per section (summary, each job's bullets, skills) per 24 hours.
+FREE_AI_ROUNDS = 2
+PRO_AI_ROUNDS = 3
+FREE_AI_DEVICE_DAILY = 20   # all sections together, per browser
+FREE_AI_IP_DAILY = 60       # per public IP (offices and mobile networks share IPs)
+AI_IP_PER_MINUTE = 10       # burst guard against scripts
+PRO_AI_USER_DAILY = 120
+_TITLE_SUFFIXES = re.compile(r"\s+(alternative version|another distinct version|alternative|experienced)$", re.I)
+
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 _EMAIL_LIMIT_PER_HOUR = 10
 _EMAIL_WINDOW_SECONDS = 3600
@@ -106,8 +117,17 @@ def _gemini_list(api_key: str, prompt: str, count: int) -> list[str]:
     raise RuntimeError("AI could not generate suggestions right now.")
 
 
+def _section_key(value, default: str) -> str:
+    value = re.sub(r"[^A-Za-z0-9:_-]", "", str(value or ""))[:80]
+    return value or default
+
+
+def _base_title(job_title: str) -> str:
+    return _TITLE_SUFFIXES.sub("", " ".join(job_title.split())).casefold()[:120]
+
+
 def _free_ai_suggestions():
-    """Safer replacement for the legacy free Resume Builder AI endpoint."""
+    """Free Resume Builder AI: 2 rounds per section for free users, 3 for Career Pro."""
     api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API") or "").strip()
     if not api_key:
         return jsonify({"error": "AI service is not configured."}), 503
@@ -117,6 +137,46 @@ def _free_ai_suggestions():
     suggest_type = str(body.get("type") or "bullets").strip().lower()
     if not job_title:
         return jsonify({"error": "Please provide a job title."}), 400
+    if suggest_type not in {"bullets", "summary", "skills"}:
+        return jsonify({"error": "Invalid type. Use bullets, summary, or skills."}), 400
+    try:
+        round_no = max(1, min(3, int(body.get("round") or 1)))
+    except (TypeError, ValueError):
+        round_no = 1
+    if _base_title(job_title) != " ".join(job_title.split()).casefold()[:120]:
+        round_no = max(round_no, 2)  # older pages add a word to the title for round 2
+
+    ip = usage_limits.client_ip()
+    device = usage_limits.device_id(body.get("device"))
+    user_id, is_pro = usage_limits.viewer()
+    who = f"user:{user_id}" if is_pro else (f"device:{device}" if device else f"ip:{ip}")
+    section = f"{suggest_type}:{_section_key(body.get('section_key'), suggest_type)}:{_base_title(job_title)}"
+    rounds = PRO_AI_ROUNDS if is_pro else FREE_AI_ROUNDS
+    limits = [(f"ai-round:{who}:{section}", rounds, usage_limits.DAY),
+              (f"ai-burst:ip:{ip}", AI_IP_PER_MINUTE, 60)]
+    if is_pro:
+        limits.append((f"ai-day:user:{user_id}", PRO_AI_USER_DAILY, usage_limits.DAY))
+    else:
+        limits.append((f"ai-day:ip:{ip}", FREE_AI_IP_DAILY, usage_limits.DAY))
+        if device:
+            limits.append((f"ai-day:device:{device}", FREE_AI_DEVICE_DAILY, usage_limits.DAY))
+
+    stamp = usage_limits.reserve(limits)
+    if stamp is None:
+        if usage_limits.used(f"ai-burst:ip:{ip}", 60) >= AI_IP_PER_MINUTE:
+            return jsonify({"error": "Too many AI requests at once. Please wait a minute and try again."}), 429
+        if usage_limits.used(limits[0][0], usage_limits.DAY) >= rounds:
+            if is_pro:
+                msg = (f"You've used all {PRO_AI_ROUNDS} AI rounds for this section today. "
+                       "Pick one of the options above or edit the text yourself.")
+                return jsonify({"error": msg, "rounds_used": rounds, "max_rounds": rounds}), 429
+            msg = (f"You've used your {FREE_AI_ROUNDS} free AI rounds for this section. Pick one of the options "
+                   f"above, or get Career Pro for {PRO_AI_ROUNDS} rounds written from your own experience.")
+            return jsonify({"error": msg, "upgrade": True, "rounds_used": rounds, "max_rounds": rounds}), 429
+        if is_pro:
+            return jsonify({"error": "You've reached today's AI limit. Please try again tomorrow."}), 429
+        return jsonify({"error": "You've reached today's free AI limit. Please try again tomorrow, "
+                                 "or get Career Pro for more AI help.", "upgrade": True}), 429
 
     if suggest_type == "bullets":
         count = 4
@@ -138,18 +198,25 @@ Rules:
 - Do NOT invent years of experience, certifications, employers, metrics, awards, or specific achievements.
 - Avoid unsupported claims such as being top-ranked or exceeding targets.
 Return ONLY a valid JSON array of exactly 4 strings."""
-    elif suggest_type == "skills":
+    else:
         count = 8
         prompt = f"""List exactly 8 commonly requested professional skills for a {job_title}.
 Return only skill names. Do not invent certifications or claim that the user has these skills.
 Return ONLY a valid JSON array of exactly 8 short strings."""
-    else:
-        return jsonify({"error": "Invalid type. Use bullets, summary, or skills."}), 400
+    if round_no > 1 and suggest_type != "skills":
+        prompt += ("\nThis is a second set: use clearly different wording and focus areas from the most "
+                   "common, generic options for this role.")
 
     try:
-        return jsonify({"suggestions": _gemini_list(api_key, prompt, count)})
+        suggestions = _gemini_list(api_key, prompt, count)
     except RuntimeError as exc:
+        usage_limits.release(limits, stamp)  # failed generations do not use up a round
         return jsonify({"error": str(exc)}), 503
+    except Exception:
+        usage_limits.release(limits, stamp)
+        raise
+    used = usage_limits.used(limits[0][0], usage_limits.DAY)
+    return jsonify({"suggestions": suggestions, "rounds_used": used, "max_rounds": rounds})
 
 
 def _pro_generate_ai_set(section: str, job_title: str, source_context: str, previous: list[str]) -> list[str]:

@@ -6,6 +6,7 @@ EggyPDF's backend and stores the returned user session locally.
 from __future__ import annotations
 
 import os
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
@@ -128,6 +129,9 @@ def user_has_career_pro(user_id: str) -> bool:
     return entitlement_active(get_career_entitlement(user_id))
 
 
+LEGACY_GRANT_DAYS = 7
+
+
 def grant_career_pro(
     user_id: str,
     *,
@@ -135,14 +139,25 @@ def grant_career_pro(
     checkout_id: str | None = None,
     payment_id: str | None = None,
 ) -> dict[str, Any]:
-    """Server-only entitlement upsert. Never call this directly from the browser."""
+    """Server-only entitlement upsert for legacy one-time checkouts.
+
+    Never call this directly from the browser. An account that already has
+    active access is left untouched (a legacy checkout must not overwrite a
+    subscription), and a new grant always ends: legacy one-time access lasts
+    LEGACY_GRANT_DAYS, like the Starter pass, never forever.
+    """
+    existing = get_career_entitlement(user_id)
+    if entitlement_active(existing):
+        return existing
     url, _, _ = _cfg()
+    ends = datetime.now(timezone.utc) + timedelta(days=LEGACY_GRANT_DAYS)
     payload = {
         "user_id": user_id,
         "status": "active",
         "product_id": product_id,
         "dodo_checkout_id": checkout_id or None,
         "dodo_payment_id": payment_id or None,
+        "access_ends_at": ends.isoformat(),
     }
     try:
         r = requests.post(

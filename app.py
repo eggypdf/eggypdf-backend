@@ -1,5 +1,4 @@
 from flask import Flask, request, jsonify, send_file
-from flask_cors import CORS
 import os, uuid, zipfile, tempfile, shutil, subprocess, io
 from werkzeug.utils import secure_filename
 
@@ -8,7 +7,22 @@ from pypdf import PdfReader, PdfWriter
 from PIL import Image
 
 app = Flask(__name__)
-CORS(app, origins="*", supports_credentials=True)
+import re as _re_cors
+
+# Only EggyPDF's own pages may call this API from a browser. (Scripts and curl
+# ignore CORS; this stops other websites using our API through their visitors.)
+_ALLOWED_ORIGINS = {"https://eggypdf.com", "https://www.eggypdf.com"}
+_ALLOWED_ORIGINS.update(o.strip().rstrip("/") for o in os.environ.get("EXTRA_ALLOWED_ORIGINS", "").split(",") if o.strip())
+_ALLOWED_ORIGIN_RE = _re_cors.compile(
+    r"^https://([a-z0-9-]+\.)?eggypdf\.pages\.dev$|^http://(localhost|127\.0\.0\.1)(:\d+)?$"
+)
+
+
+def allowed_origin(origin):
+    origin = (origin or "").strip().rstrip("/")
+    return origin if origin and (origin in _ALLOWED_ORIGINS or _ALLOWED_ORIGIN_RE.match(origin)) else None
+
+
 
 UPLOAD_FOLDER = tempfile.mkdtemp()
 OUTPUT_FOLDER = tempfile.mkdtemp()
@@ -42,11 +56,28 @@ def send_temp_file(path, *, cleanup_paths=None, **kwargs):
 def file_too_large(_error):
     return jsonify({"error": "File is too large. Maximum upload size is 50 MB."}), 413
 
-def add_cors_headers(response):
-    response.headers['Access-Control-Allow-Origin'] = '*'
+def _apply_cors(response):
+    origin = allowed_origin(request.headers.get('Origin'))
+    response.headers.pop('Access-Control-Allow-Credentials', None)
+    if origin:
+        response.headers['Access-Control-Allow-Origin'] = origin
+    else:
+        response.headers.pop('Access-Control-Allow-Origin', None)
+    response.headers['Vary'] = 'Origin'
     response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
     response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
     return response
+
+
+def add_cors_headers(response):
+    return _apply_cors(response)
+
+
+def _tool_error(label, exc):
+    """Log the real error for us; show the visitor a clear message with no server paths."""
+    app.logger.exception("%s: %s", label, exc)
+    return jsonify({"error": f"{label}. The file may be damaged, password-protected or in a format "
+                             "we cannot read. Please try another file."}), 500
 
 @app.after_request
 def after_request(response):
@@ -56,11 +87,7 @@ def after_request(response):
 def handle_options():
     if request.method == 'OPTIONS':
         from flask import Response
-        r = Response()
-        r.headers['Access-Control-Allow-Origin'] = '*'
-        r.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
-        r.headers['Access-Control-Allow-Headers'] = 'Content-Type'
-        return r
+        return _apply_cors(Response())
 
 
 # ─── HEALTH CHECK ───
@@ -95,7 +122,7 @@ def merge_pdf():
             writer.write(fh)
     except Exception as e:
         cleanup(*saved)
-        return jsonify({"error": f"Merge failed: {str(e)}"}), 500
+        return _tool_error("Merge failed", e)
 
     cleanup(*saved)
     return send_temp_file(out, as_attachment=True, download_name='merged.pdf', mimetype='application/pdf')
@@ -575,7 +602,7 @@ def pdf_to_word():
 
     except Exception as e:
         cleanup(saved, render_dir, out)
-        return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
+        return _tool_error("Conversion failed", e)
 
     cleanup(saved, render_dir)
     return send_temp_file(
@@ -629,7 +656,7 @@ def word_to_pdf():
         _office_to_pdf(saved, out, timeout=90)
     except Exception as e:
         cleanup(saved, out)
-        return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
+        return _tool_error("Conversion failed", e)
 
     cleanup(saved)
     if not os.path.exists(out) or os.path.getsize(out) == 0:
@@ -693,7 +720,7 @@ def jpg_to_pdf():
         out = _images_to_pdf(saved_paths, make_output_path('pdf'))
     except Exception as e:
         cleanup(*saved_paths)
-        return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
+        return _tool_error("Conversion failed", e)
 
     cleanup(*saved_paths)
     return send_temp_file(out, as_attachment=True, download_name='images.pdf', mimetype='application/pdf')
@@ -754,7 +781,7 @@ def add_watermark():
         out = _stamp_pages(saved, draw)
     except Exception as e:
         cleanup(saved, locals().get('out'))
-        return jsonify({"error": f"Watermark failed: {str(e)}"}), 500
+        return _tool_error("Watermark failed", e)
 
     cleanup(saved)
     return send_temp_file(out, as_attachment=True, download_name='watermarked.pdf', mimetype='application/pdf')
@@ -777,13 +804,13 @@ def protect_pdf():
         writer = PdfWriter()
         for page in reader.pages:
             writer.add_page(page)
-        writer.encrypt(password)
+        writer.encrypt(password, algorithm="AES-256")  # AES-256 (PDF 2.0); RC4 is weak
         out = make_output_path('pdf')
         with open(out, 'wb') as fh:
             writer.write(fh)
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Protection failed: {str(e)}"}), 500
+        return _tool_error("Protection failed", e)
 
     cleanup(saved)
     return send_temp_file(out, as_attachment=True, download_name='protected.pdf', mimetype='application/pdf')
@@ -838,7 +865,7 @@ def pdf_to_jpg():
                            download_name='pdf_pages.zip', mimetype='application/zip')
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
+        return _tool_error("Conversion failed", e)
 
 
 # ─── 10. PDF TO PNG ───
@@ -887,7 +914,7 @@ def pdf_to_png():
                            download_name='pdf_pages.zip', mimetype='application/zip')
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
+        return _tool_error("Conversion failed", e)
 
 
 # ─── 11. PNG TO PDF ───
@@ -911,7 +938,7 @@ def png_to_pdf():
         out = _images_to_pdf(saved_paths, make_output_path('pdf'))
     except Exception as e:
         cleanup(*saved_paths)
-        return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
+        return _tool_error("Conversion failed", e)
 
     cleanup(*saved_paths)
     return send_temp_file(out, as_attachment=True,
@@ -962,7 +989,7 @@ def rotate_pdf():
             writer.write(fh)
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Rotation failed: {str(e)}"}), 500
+        return _tool_error("Rotation failed", e)
 
     cleanup(saved)
     return send_temp_file(out, as_attachment=True,
@@ -1013,7 +1040,7 @@ def delete_pages():
             writer.write(fh)
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Page deletion failed: {str(e)}"}), 500
+        return _tool_error("Page deletion failed", e)
 
     cleanup(saved)
     return send_temp_file(out, as_attachment=True,
@@ -1090,7 +1117,7 @@ def unlock_pdf():
             opened = True
         except Exception as e:
             cleanup(saved)
-            return jsonify({"error": f"Unlock failed: {str(e)}"}), 500
+            return _tool_error("Unlock failed", e)
 
     if not opened:
         cleanup(saved)
@@ -1152,7 +1179,7 @@ def add_page_numbers():
 
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Failed to add page numbers: {str(e)}"}), 500
+        return _tool_error("Failed to add page numbers", e)
 
     cleanup(saved)
     return send_temp_file(out, as_attachment=True,
@@ -1202,7 +1229,7 @@ def crop_pdf():
 
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Crop failed: {str(e)}"}), 500
+        return _tool_error("Crop failed", e)
 
     cleanup(saved)
     return send_temp_file(out, as_attachment=True,
@@ -1226,7 +1253,7 @@ def ppt_to_pdf():
         _office_to_pdf(saved, out, timeout=120)
     except Exception as e:
         cleanup(saved, out)
-        return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
+        return _tool_error("Conversion failed", e)
 
     cleanup(saved)
     if not os.path.exists(out) or os.path.getsize(out) == 0:
@@ -1251,7 +1278,7 @@ def excel_to_pdf():
         _office_to_pdf(saved, out, timeout=120)
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
+        return _tool_error("Conversion failed", e)
 
     cleanup(saved)
     if not os.path.exists(out):
@@ -1309,7 +1336,7 @@ def pdf_to_excel():
         return jsonify({"error": "PDF to Excel library not installed on server."}), 500
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Extraction failed: {str(e)}"}), 500
+        return _tool_error("Extraction failed", e)
 
     cleanup(saved)
     return send_temp_file(
@@ -1347,7 +1374,7 @@ def pdf_to_text():
 
     except Exception as e:
         cleanup(saved)
-        return jsonify({"error": f"Text extraction failed: {str(e)}"}), 500
+        return _tool_error("Text extraction failed", e)
 
     cleanup(saved)
     return send_file(out_buf, as_attachment=True,
@@ -1434,7 +1461,7 @@ def pdf_to_ppt():
         return jsonify({"error": "PowerPoint conversion support is temporarily unavailable."}), 500
     except Exception as e:
         cleanup(saved, out_dir, out)
-        return jsonify({"error": f"Conversion failed: {str(e)}"}), 500
+        return _tool_error("Conversion failed", e)
 
     cleanup(saved, out_dir)
     return send_temp_file(
@@ -1852,33 +1879,9 @@ def send_cv_email():
         print(f"Brevo error {e.code}: {body}")
         return jsonify({"error": f"Email failed: {e.code}"}), 500
     except Exception as e:
-        return jsonify({"error": f"Email failed: {str(e)}"}), 500
+        app.logger.exception("Email failed: %s", e)
+        return jsonify({"error": "We could not send the email right now. Please try again shortly."}), 500
 
-
-# ─── AI: DIAGNOSTIC — LIST AVAILABLE MODELS ───
-@app.route('/api/ai-models', methods=['GET', 'OPTIONS'])
-def list_ai_models():
-    """Lists all Gemini models available for the configured API key."""
-    import urllib.request
-    import urllib.error
-    import json as json_lib
-
-    GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
-    if not GEMINI_API_KEY:
-        return jsonify({"error": "GEMINI_API_KEY not set on Render"}), 503
-
-    try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-        req = urllib.request.Request(url, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json_lib.loads(resp.read().decode("utf-8"))
-        models = [m["name"] for m in data.get("models", [])]
-        return jsonify({"available_models": models, "count": len(models)})
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="ignore")
-        return jsonify({"error": f"HTTP {e.code}", "detail": body[:300]}), e.code
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
 
 # ─── AI: RESUME SUGGESTIONS ───
 @app.route('/api/ai-suggestions', methods=['POST', 'OPTIONS'])
@@ -2030,7 +2033,8 @@ def ai_suggestions():
         return jsonify({"suggestions": suggestions})
 
     except Exception as e:
-        return jsonify({"error": f"AI failed: {str(e)}"}), 500
+        app.logger.exception("AI failed: %s", e)
+        return jsonify({"error": "AI could not generate suggestions right now. Please try again."}), 500
 
 
 if __name__ == '__main__':
