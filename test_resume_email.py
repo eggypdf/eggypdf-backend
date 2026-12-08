@@ -28,25 +28,35 @@ class EntitlementExpiryTests(unittest.TestCase):
 
 class ResumePdfTests(unittest.TestCase):
     def test_pdf_has_real_text_and_blocks_local_and_network_files(self):
-        fetched = []
-        real = resume_pdf._safe_fetcher
-
-        def spy(url, *a, **k):
-            fetched.append(url)
-            return real(url, *a, **k)
-
-        with patch.object(resume_pdf, "_safe_fetcher", spy):
-            pdf = resume_pdf.render_resume_pdf(HTML)
+        pdf = resume_pdf.render_resume_pdf(HTML)
         self.assertTrue(pdf.startswith(b"%PDF"))
         from pypdf import PdfReader
         import io
         text = PdfReader(io.BytesIO(pdf)).pages[0].extract_text()
         self.assertIn("Sales Executive", text)
         self.assertNotIn("root:", text)
-        with self.assertRaises(resume_pdf.ResumePdfError):
-            resume_pdf._safe_fetcher("file:///etc/passwd")
-        with self.assertRaises(resume_pdf.ResumePdfError):
-            resume_pdf._safe_fetcher("http://169.254.169.254/")
+        fetcher = resume_pdf._make_fetcher()
+        for url in ("file:///etc/passwd", "http://169.254.169.254/", "https://evil.example/x.png",
+                    "ftp://fonts.googleapis.com/x"):
+            with self.assertRaises(Exception, msg=url):
+                fetcher.fetch(url)
+
+    def test_inline_images_only_png_jpeg_webp_with_matching_bytes(self):
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 40).decode()
+        resume_pdf._check_data_url("data:image/png;base64," + png)  # allowed
+        eps = base64.b64encode(b"%!PS-Adobe-3.0 EPSF-3.0\n" + b"x" * 40).decode()
+        for url in ("data:application/postscript;base64," + eps,
+                    "data:image/png;base64," + eps,          # EPS disguised as PNG
+                    "data:image/x-eps;base64," + eps,
+                    "data:image/tiff;base64," + png):
+            with self.assertRaises(resume_pdf.ResumePdfError, msg=url[:40]):
+                resume_pdf._check_data_url(url)
+
+    def test_disguised_eps_image_does_not_break_rendering(self):
+        eps = base64.b64encode(b"%!PS-Adobe-3.0 EPSF-3.0\n" + b"x" * 40).decode()
+        html = HTML.replace("</body>", f"<img src='data:image/png;base64,{eps}'></body>")
+        pdf = resume_pdf.render_resume_pdf(html)
+        self.assertTrue(pdf.startswith(b"%PDF"))
 
     def test_empty_and_oversized(self):
         with self.assertRaises(resume_pdf.ResumePdfError):

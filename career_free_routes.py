@@ -5,14 +5,25 @@ from flask import Blueprint, jsonify, request
 from werkzeug.utils import secure_filename
 
 from career_v2 import extract_resume_upload
+import usage_limits
 
 career_free_bp = Blueprint("career_free", __name__)
 MAX_TEXT_LENGTH = 100_000
+# Text extraction runs OCR on scanned CVs, which is CPU-heavy on our server.
+EXTRACT_PER_HOUR = 20
+EXTRACT_PER_MINUTE = 4
 
 
 @career_free_bp.post("/api/career/ats/extract-resume")
 def extract_resume_for_ats():
     """Extract readable CV content without requiring Career Pro."""
+    ip = usage_limits.client_ip()
+    limits = [(f"ats-extract-hour:{ip}", EXTRACT_PER_HOUR, 3600),
+              (f"ats-extract-min:{ip}", EXTRACT_PER_MINUTE, 60)]
+    stamp = usage_limits.reserve(limits)
+    if stamp is None:
+        return jsonify({"success": False, "error": "Too many CV uploads from your network. "
+                        "Please wait a few minutes, or paste your CV text instead."}), 429
     try:
         upload = request.files.get("resume") or request.files.get("file")
         if not upload:
@@ -36,6 +47,7 @@ def extract_resume_for_ats():
             }
         )
     except ValueError as exc:
+        usage_limits.release(limits, stamp)  # nothing heavy ran, so it does not count
         return jsonify({"success": False, "error": str(exc)}), 400
     except Exception:
         return (

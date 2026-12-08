@@ -13,6 +13,8 @@ from typing import Any
 import requests
 from flask import Blueprint, jsonify, request
 
+import usage_limits
+
 from account_routes import (
     _api_error,
     _cfg,
@@ -32,6 +34,8 @@ _MAX_STATE_BYTES = 3_500_000
 _MAX_PDF_BYTES = 8_000_000
 _MAX_RESUMES = 10
 _MAX_PRO_AI_SETS = 3
+_PRO_AI_DAILY = 120
+_PRO_AI_PER_MINUTE = 10
 
 
 def _now() -> str:
@@ -462,8 +466,20 @@ def pro_ai_suggestions():
         sets = entry.setdefault("sets", [])
         generated = False
         if len(sets) < _MAX_PRO_AI_SETS:
+            # Editing the job title starts a new 3-round cache, so cap fresh
+            # generations per account too (stops runaway AI cost).
+            limits = [(f"pro-ai-day:{user['id']}", _PRO_AI_DAILY, usage_limits.DAY),
+                      (f"pro-ai-min:{user['id']}", _PRO_AI_PER_MINUTE, 60)]
+            stamp = usage_limits.reserve(limits)
+            if stamp is None:
+                return jsonify({"success": False, "error": "You've reached the AI limit for now. "
+                                "Please wait a minute, or try again tomorrow if you've used today's AI rounds."}), 429
             previous = [item for group in sets for item in (group if isinstance(group, list) else [])]
-            options = _generate_ai_set(section, job_title, source_context, previous)
+            try:
+                options = _generate_ai_set(section, job_title, source_context, previous)
+            except Exception:
+                usage_limits.release(limits, stamp)
+                raise
             sets.append(options)
             entry["display_index"] = len(sets) - 1
             generated = True
