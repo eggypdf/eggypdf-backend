@@ -804,7 +804,7 @@ def protect_pdf():
         writer = PdfWriter()
         for page in reader.pages:
             writer.add_page(page)
-        writer.encrypt(password)
+        writer.encrypt(password, algorithm="AES-256")  # AES-256 (PDF 2.0); RC4 is weak
         out = make_output_path('pdf')
         with open(out, 'wb') as fh:
             writer.write(fh)

@@ -128,6 +128,18 @@ class CorsAndErrorTests(unittest.TestCase):
             self.assertIn("Please try another file", msg)
 
 
+class ProtectPdfTests(unittest.TestCase):
+    def test_protect_uses_aes_256(self):
+        from pypdf import PdfReader, PdfWriter
+        w = PdfWriter(); w.add_blank_page(200, 200); buf = io.BytesIO(); w.write(buf)
+        r = pdf_app.test_client().post("/api/protect", data={"file": (io.BytesIO(buf.getvalue()), "a.pdf"), "password": "secret1"})
+        self.assertEqual(r.status_code, 200, r.data[:200])
+        out = PdfReader(io.BytesIO(r.data))
+        self.assertTrue(out.is_encrypted)
+        self.assertEqual(int(out.trailer["/Encrypt"]["/V"]), 5)   # AES-256
+        self.assertTrue(out.decrypt("secret1"))
+
+
 class LegacyGrantTests(unittest.TestCase):
     @patch("account_routes._cfg", return_value=("https://db.example", "anon", "service"))
     @patch("account_routes.get_career_entitlement", return_value={"status": "active", "access_ends_at": None, "plan": "basic"})

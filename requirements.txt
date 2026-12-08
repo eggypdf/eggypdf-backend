@@ -17,3 +17,4 @@ requests>=2.31,<3
 standardwebhooks>=1.0,<2
 img2pdf>=0.5,<0.7
 weasyprint>=70,<71
+cryptography>=42,<52  # needed for AES-256 in Protect PDF
