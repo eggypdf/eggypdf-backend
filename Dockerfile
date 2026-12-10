@@ -27,6 +27,8 @@ ENV PORT=10000
 ENV PYTHONUNBUFFERED=1
 EXPOSE 10000
 
-# 4 threads: a slow conversion no longer blocks every other visitor (one request at a time before).
-# Heavy jobs (compression) keep their own one-at-a-time limit inside the app.
-CMD gunicorn wsgi:app --bind 0.0.0.0:$PORT --timeout 300 --workers 1 --threads 4 --worker-class gthread --preload
+# Sized for Render's 1 CPU / 2 GB instance. 8 threads so quick tools keep answering while
+# long jobs run; the long jobs themselves run at low priority with their own limits inside
+# the app (compression 1 at a time, PDF to Word editable 2 at a time, LibreOffice 1 at a time).
+# One worker on purpose: compression job status is kept in this process's memory.
+CMD gunicorn wsgi:app --bind 0.0.0.0:$PORT --timeout 300 --workers 1 --threads 8 --worker-class gthread --preload
