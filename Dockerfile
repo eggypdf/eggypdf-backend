@@ -25,10 +25,13 @@ COPY app.py smart_compress.py career_engine.py career_routes.py career_free_rout
 
 ENV PORT=10000
 ENV PYTHONUNBUFFERED=1
+ENV EGGY_WARMUP=1
 EXPOSE 10000
 
-# Sized for Render's 1 CPU / 2 GB instance. 8 threads so quick tools keep answering while
-# long jobs run; the long jobs themselves run at low priority with their own limits inside
+# Sized for Render's 1 CPU / 2 GB instance. 20 threads: up to 12 can be visitors waiting in
+# the Compress line, which leaves room for quick tools while long jobs run; the long jobs themselves run at low priority with their own limits inside
 # the app (compression 1 at a time, PDF to Word editable 2 at a time, LibreOffice 1 at a time).
-# One worker on purpose: compression job status is kept in this process's memory.
-CMD gunicorn wsgi:app --bind 0.0.0.0:$PORT --timeout 300 --workers 1 --threads 8 --worker-class gthread --preload
+# Safe to run on several servers at once (Render autoscaling): the site uses one-request
+# Compress, so no visitor depends on one particular server. --graceful-timeout lets work in
+# progress finish when Render removes a server after a busy period.
+CMD gunicorn wsgi:app --bind 0.0.0.0:$PORT --timeout 300 --graceful-timeout 90 --workers 1 --threads 20 --worker-class gthread --preload

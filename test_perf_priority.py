@@ -55,3 +55,29 @@ def test_visitor_sees_the_busy_message():
     with app.app.test_request_context():
         resp, status = app._tool_error('Conversion failed', app._ToolMessage('The converter is busy.'))
         assert status == 503 and resp.get_json()['error'] == 'The converter is busy.'
+
+
+def test_one_request_compress_returns_a_pdf_and_frees_its_place():
+    """The site's Compress mode: any server can answer, so Render can run several."""
+    app = _app()
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, 'a.pdf')
+        _tiny_pdf(src)
+        client = app.app.test_client()
+        with open(src, 'rb') as fh:
+            r = client.post('/api/compress', data={'file': (fh, 'a.pdf'), 'level': 'smart'},
+                            content_type='multipart/form-data')
+        assert r.status_code == 200 and r.data[:5] == b'%PDF-'
+        assert app._compress_waiting == 0
+
+
+def test_one_request_compress_says_busy_when_the_line_is_full(monkeypatch):
+    app = _app()
+    monkeypatch.setattr(app, '_compress_waiting', app.COMPRESS_QUEUE)
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, 'a.pdf')
+        _tiny_pdf(src)
+        with open(src, 'rb') as fh:
+            r = app.app.test_client().post('/api/compress', data={'file': (fh, 'a.pdf'), 'level': 'smart'},
+                                           content_type='multipart/form-data')
+        assert r.status_code == 503 and 'busy' in r.get_json()['error']

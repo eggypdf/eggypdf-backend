@@ -292,6 +292,19 @@ COMPRESS_JOB_TTL_SECONDS = 15 * 60
 # only 2 were allowed and the 3rd visitor at the same moment was told "busy" straight away.
 COMPRESS_QUEUE = max(2, int(os.environ.get('COMPRESS_QUEUE', '12')))
 COMPRESS_WAIT_SECONDS = 35
+_compress_waiting = 0  # one-request (synchronous) compressions in progress or in line
+_compress_waiting_lock = threading.Lock()
+
+
+def _set_compress_waiting(delta):
+    global _compress_waiting  # caller holds _compress_waiting_lock
+    _compress_waiting += delta
+
+
+def _compress_in_flight():
+    with _compress_jobs_lock:
+        jobs = sum(j['status'] in ('queued', 'processing') for j in _compress_jobs.values())
+    return jobs + _compress_waiting
 _compress_jobs = {}
 _compress_jobs_lock = threading.Lock()
 GS_BIN = shutil.which('gs')
@@ -486,23 +499,31 @@ def compress_pdf():
         _reap_compress_jobs()
         job_id = uuid.uuid4().hex
         with _compress_jobs_lock:
-            if sum(j['status'] in ('queued', 'processing') for j in _compress_jobs.values()) >= COMPRESS_QUEUE:
+            if sum(j['status'] in ('queued', 'processing') for j in _compress_jobs.values()) + _compress_waiting >= COMPRESS_QUEUE:
                 cleanup(saved)
                 return jsonify({"error": "The compressor is busy. Please retry shortly."}), 503
             _compress_jobs[job_id] = {'status': 'queued', 'created': time.time()}
         threading.Thread(target=_compress_worker, args=(job_id, saved, level), daemon=True).start()
         return jsonify({"job_id": job_id, "status": "queued"}), 202
 
-    # Legacy synchronous mode (old frontends / API callers): same result, but
-    # now bounded by the time budget and taking turns with other compressions.
+    # One-request mode: upload, wait in line, get the PDF back in the same response. The site
+    # uses this, because any server can answer it, so Render can run several servers at once.
+    # (The job mode above keeps its status in this server's memory, so it needs one server.)
+    with _compress_waiting_lock:
+        if _compress_in_flight() >= COMPRESS_QUEUE:
+            cleanup(saved)
+            return jsonify({"error": "The compressor is busy. Please retry shortly."}), 503
+        _set_compress_waiting(+1)
     try:
-        if not _COMPRESS_SLOTS.acquire(timeout=8):
+        if not _COMPRESS_SLOTS.acquire(timeout=COMPRESS_WAIT_SECONDS):
             return jsonify({"error": "The compressor is busy. Please retry shortly."}), 503
         try:
             out, err, status = _compress_pdf_file(saved, level)
         finally:
             _COMPRESS_SLOTS.release()
     finally:
+        with _compress_waiting_lock:
+            _set_compress_waiting(-1)
         cleanup(saved)
     if not out:
         return jsonify({"error": err}), status
@@ -685,6 +706,47 @@ def _office_to_pdf(saved, out, timeout=120):
         return False
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+# Warm-up: the first PDF to Word and the first LibreOffice conversion after a server starts
+# are slow (about 10 s) while their programs load from disk. Render checks the health URL as
+# soon as a server starts, so that first request starts a background warm-up in this worker,
+# before visitors arrive. Switched on only where EGGY_WARMUP=1 (the Dockerfile sets it).
+_WARM_STARTED = False
+_WARM_LOCK = threading.Lock()
+
+
+def _warm_up():
+    d = tempfile.mkdtemp(prefix='warm_')
+    try:
+        from reportlab.pdfgen import canvas
+        pdf = os.path.join(d, 'warm.pdf')
+        c = canvas.Canvas(pdf)
+        c.drawString(72, 720, 'EggyPDF warm-up')
+        c.save()
+        _editable_pdf_to_docx(pdf, os.path.join(d, 'warm.docx'))
+        txt = os.path.join(d, 'warm.txt')
+        with open(txt, 'w') as fh:
+            fh.write('EggyPDF warm-up')
+        _office_to_pdf(txt, os.path.join(d, 'warm_lo.pdf'), timeout=90)
+        print("EggyPDF warm-up finished", flush=True)
+    except Exception as exc:  # warm-up is a speed-up only; never break the server
+        app.logger.warning("Warm-up skipped: %s", exc)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@app.before_request
+def _start_warm_up_once():
+    global _WARM_STARTED
+    if _WARM_STARTED or os.environ.get('EGGY_WARMUP') != '1':
+        return None
+    with _WARM_LOCK:
+        if _WARM_STARTED:
+            return None
+        _WARM_STARTED = True
+    threading.Thread(target=_warm_up, daemon=True).start()
+    return None
 
 
 # ─── 5. WORD TO PDF ───
