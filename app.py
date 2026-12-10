@@ -287,6 +287,11 @@ COMPRESS_BUDGET_SECONDS = max(5, min(40, int(os.environ.get('COMPRESS_BUDGET_SEC
 SMART_PASS_SECONDS = 8  # pypdf pass: only simple JPEG pages; quick to give up
 _COMPRESS_SLOTS = threading.BoundedSemaphore(1)
 COMPRESS_JOB_TTL_SECONDS = 15 * 60
+# Compressions take turns (one at a time on 1 CPU). Up to COMPRESS_QUEUE can wait in line,
+# each for up to COMPRESS_WAIT_SECONDS, which fits inside the site's 45-second wait. Before,
+# only 2 were allowed and the 3rd visitor at the same moment was told "busy" straight away.
+COMPRESS_QUEUE = max(2, int(os.environ.get('COMPRESS_QUEUE', '12')))
+COMPRESS_WAIT_SECONDS = 35
 _compress_jobs = {}
 _compress_jobs_lock = threading.Lock()
 GS_BIN = shutil.which('gs')
@@ -430,7 +435,7 @@ def _reap_compress_jobs():
 def _compress_worker(job_id, saved, level):
     out, err, status = None, "Compression failed unexpectedly. Please try again.", 500
     try:
-        if not _COMPRESS_SLOTS.acquire(timeout=8):
+        if not _COMPRESS_SLOTS.acquire(timeout=COMPRESS_WAIT_SECONDS):
             err, status = "The compressor is busy. Please retry shortly.", 503
             return
         try:
@@ -481,7 +486,7 @@ def compress_pdf():
         _reap_compress_jobs()
         job_id = uuid.uuid4().hex
         with _compress_jobs_lock:
-            if sum(j['status'] in ('queued', 'processing') for j in _compress_jobs.values()) >= 2:
+            if sum(j['status'] in ('queued', 'processing') for j in _compress_jobs.values()) >= COMPRESS_QUEUE:
                 cleanup(saved)
                 return jsonify({"error": "The compressor is busy. Please retry shortly."}), 503
             _compress_jobs[job_id] = {'status': 'queued', 'created': time.time()}
