@@ -1,6 +1,15 @@
 from flask import Flask, request, jsonify, send_file
-import os, uuid, zipfile, tempfile, shutil, subprocess, io
+import os, sys, uuid, zipfile, tempfile, shutil, subprocess, io
 from werkzeug.utils import secure_filename
+
+_NICE = shutil.which('nice')
+
+
+def _low(cmd):
+    """Run a long job at lower CPU priority, so quick conversions (Word to PDF, Protect...)
+    are not stuck behind a big compression or PDF to Word job on a 1-CPU server."""
+    return ([_NICE, '-n', '10'] + list(cmd)) if _NICE else list(cmd)
+
 
 # Core only — heavy libs imported lazily inside each route
 from pypdf import PdfReader, PdfWriter
@@ -73,8 +82,15 @@ def add_cors_headers(response):
     return _apply_cors(response)
 
 
+class _ToolMessage(RuntimeError):
+    """An error whose text is safe and useful to show the visitor as it is (busy, too complex)."""
+
+
 def _tool_error(label, exc):
     """Log the real error for us; show the visitor a clear message with no server paths."""
+    if isinstance(exc, _ToolMessage):
+        app.logger.warning("%s: %s", label, exc)
+        return jsonify({"error": str(exc)}), 503
     app.logger.exception("%s: %s", label, exc)
     return jsonify({"error": f"{label}. The file may be damaged, password-protected or in a format "
                              "we cannot read. Please try another file."}), 500
@@ -145,7 +161,7 @@ def _split_pages_with_ghostscript(input_path, page_count, seconds=240):
            '-dSubsetFonts=true', '-dCompressFonts=true', '-dDetectDuplicateImages=true',
            '-sOutputFile=' + os.path.join(folder, 'p%05d.pdf'), input_path]
     try:
-        result = subprocess.run(cmd, timeout=seconds, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        result = subprocess.run(_low(cmd), timeout=seconds, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         files = sorted(os.path.join(folder, n) for n in os.listdir(folder) if n.endswith('.pdf'))
         if result.returncode != 0 or len(files) != page_count:
             raise RuntimeError('ghostscript split incomplete')
@@ -271,6 +287,24 @@ COMPRESS_BUDGET_SECONDS = max(5, min(40, int(os.environ.get('COMPRESS_BUDGET_SEC
 SMART_PASS_SECONDS = 8  # pypdf pass: only simple JPEG pages; quick to give up
 _COMPRESS_SLOTS = threading.BoundedSemaphore(1)
 COMPRESS_JOB_TTL_SECONDS = 15 * 60
+# Compressions take turns (one at a time on 1 CPU). Up to COMPRESS_QUEUE can wait in line,
+# each for up to COMPRESS_WAIT_SECONDS, which fits inside the site's 45-second wait. Before,
+# only 2 were allowed and the 3rd visitor at the same moment was told "busy" straight away.
+COMPRESS_QUEUE = max(2, int(os.environ.get('COMPRESS_QUEUE', '12')))
+COMPRESS_WAIT_SECONDS = 35
+_compress_waiting = 0  # one-request (synchronous) compressions in progress or in line
+_compress_waiting_lock = threading.Lock()
+
+
+def _set_compress_waiting(delta):
+    global _compress_waiting  # caller holds _compress_waiting_lock
+    _compress_waiting += delta
+
+
+def _compress_in_flight():
+    with _compress_jobs_lock:
+        jobs = sum(j['status'] in ('queued', 'processing') for j in _compress_jobs.values())
+    return jobs + _compress_waiting
 _compress_jobs = {}
 _compress_jobs_lock = threading.Lock()
 GS_BIN = shutil.which('gs')
@@ -323,7 +357,7 @@ def _run_ghostscript(source, original, dst, seconds, before_pages, before_words)
            '-dDownsampleMonoImages=true', '-dMonoImageResolution=300',
            '-dMonoImageDownsampleThreshold=1.1', '-dAutoRotatePages=/None',
            '-sOutputFile=' + dst, source]
-    result = subprocess.run(cmd, timeout=seconds, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    result = subprocess.run(_low(cmd), timeout=seconds, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if getattr(result, 'returncode', 1) != 0 or not os.path.isfile(dst):
         return False
     err = result.stderr if isinstance(getattr(result, 'stderr', None), bytes) else b''
@@ -358,8 +392,8 @@ def _compress_pdf_file(saved, level):
     try:
         try:
             result = subprocess.run(
-                [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smart_compress.py'),
-                 saved, smart_out, str(max(1, SMART_PASS_SECONDS - 1))],
+                _low([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smart_compress.py'),
+                      saved, smart_out, str(max(1, SMART_PASS_SECONDS - 1))]),
                 timeout=SMART_PASS_SECONDS, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             if result.returncode == 0 and os.path.isfile(smart_out) and 0 < os.path.getsize(smart_out) < original:
                 best = smart_out
@@ -414,7 +448,7 @@ def _reap_compress_jobs():
 def _compress_worker(job_id, saved, level):
     out, err, status = None, "Compression failed unexpectedly. Please try again.", 500
     try:
-        if not _COMPRESS_SLOTS.acquire(timeout=8):
+        if not _COMPRESS_SLOTS.acquire(timeout=COMPRESS_WAIT_SECONDS):
             err, status = "The compressor is busy. Please retry shortly.", 503
             return
         try:
@@ -465,23 +499,31 @@ def compress_pdf():
         _reap_compress_jobs()
         job_id = uuid.uuid4().hex
         with _compress_jobs_lock:
-            if sum(j['status'] in ('queued', 'processing') for j in _compress_jobs.values()) >= 2:
+            if sum(j['status'] in ('queued', 'processing') for j in _compress_jobs.values()) + _compress_waiting >= COMPRESS_QUEUE:
                 cleanup(saved)
                 return jsonify({"error": "The compressor is busy. Please retry shortly."}), 503
             _compress_jobs[job_id] = {'status': 'queued', 'created': time.time()}
         threading.Thread(target=_compress_worker, args=(job_id, saved, level), daemon=True).start()
         return jsonify({"job_id": job_id, "status": "queued"}), 202
 
-    # Legacy synchronous mode (old frontends / API callers): same result, but
-    # now bounded by the time budget and taking turns with other compressions.
+    # One-request mode: upload, wait in line, get the PDF back in the same response. The site
+    # uses this, because any server can answer it, so Render can run several servers at once.
+    # (The job mode above keeps its status in this server's memory, so it needs one server.)
+    with _compress_waiting_lock:
+        if _compress_in_flight() >= COMPRESS_QUEUE:
+            cleanup(saved)
+            return jsonify({"error": "The compressor is busy. Please retry shortly."}), 503
+        _set_compress_waiting(+1)
     try:
-        if not _COMPRESS_SLOTS.acquire(timeout=8):
+        if not _COMPRESS_SLOTS.acquire(timeout=COMPRESS_WAIT_SECONDS):
             return jsonify({"error": "The compressor is busy. Please retry shortly."}), 503
         try:
             out, err, status = _compress_pdf_file(saved, level)
         finally:
             _COMPRESS_SLOTS.release()
     finally:
+        with _compress_waiting_lock:
+            _set_compress_waiting(-1)
         cleanup(saved)
     if not out:
         return jsonify({"error": err}), status
@@ -545,11 +587,11 @@ def pdf_to_word():
             render_dir = os.path.join(OUTPUT_FOLDER, uuid.uuid4().hex)
             os.makedirs(render_dir, exist_ok=True)
             prefix = os.path.join(render_dir, 'page')
-            result = subprocess.run([
+            result = subprocess.run(_low([
                 'pdftoppm', '-jpeg', '-r', '144',
                 '-jpegopt', 'quality=90',
                 saved, prefix
-            ], capture_output=True, timeout=180)
+            ]), capture_output=True, timeout=180)
 
             images = sorted([
                 os.path.join(render_dir, name)
@@ -590,12 +632,7 @@ def pdf_to_word():
         else:
             # Editable mode is best-effort: PDF is fixed-position while Word
             # reflows content, so complex fonts/columns can still shift.
-            from pdf2docx import Converter
-            cv = Converter(saved)
-            try:
-                cv.convert(out, start=0, end=None, multi_processing=False)
-            finally:
-                cv.close()
+            _editable_pdf_to_docx(saved, out)
 
         if not os.path.exists(out) or os.path.getsize(out) == 0:
             raise RuntimeError("The Word file could not be created.")
@@ -611,6 +648,37 @@ def pdf_to_word():
         download_name='converted.docx',
         mimetype='application/vnd.openxmlformats-officedocument.wordprocessingml.document'
     )
+
+
+# PDF to Word (editable) is the heaviest tool. It runs in its own low-priority process, so it
+# no longer holds Python's lock and slows every other request, and at most 2 run at once.
+_PDF2DOCX_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get('PDF2DOCX_JOBS', '2'))))
+_PDF2DOCX_SECONDS = 240
+_PDF2DOCX_SCRIPT = (
+    "import sys\n"
+    "from pdf2docx import Converter\n"
+    "cv = Converter(sys.argv[1])\n"
+    "try:\n"
+    "    cv.convert(sys.argv[2], start=0, end=None, multi_processing=False)\n"
+    "finally:\n"
+    "    cv.close()\n"
+)
+
+
+def _editable_pdf_to_docx(saved, out):
+    if not _PDF2DOCX_SLOTS.acquire(timeout=90):
+        raise _ToolMessage("The converter is busy. Please try again in a minute.")
+    try:
+        result = subprocess.run(_low([sys.executable, '-c', _PDF2DOCX_SCRIPT, saved, out]),
+                                capture_output=True, timeout=_PDF2DOCX_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise _ToolMessage("This PDF is too complex to convert in time. Try Exact look mode, "
+                           "or split the PDF into smaller parts.")
+    finally:
+        _PDF2DOCX_SLOTS.release()
+    if result.returncode != 0:
+        tail = (result.stderr or b'')[-400:].decode('utf-8', 'replace').strip()
+        raise RuntimeError("PDF to Word failed. " + (tail.splitlines()[-1] if tail else ''))
 
 
 _OFFICE_LOCK = threading.Lock()
@@ -638,6 +706,47 @@ def _office_to_pdf(saved, out, timeout=120):
         return False
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+# Warm-up: the first PDF to Word and the first LibreOffice conversion after a server starts
+# are slow (about 10 s) while their programs load from disk. Render checks the health URL as
+# soon as a server starts, so that first request starts a background warm-up in this worker,
+# before visitors arrive. Switched on only where EGGY_WARMUP=1 (the Dockerfile sets it).
+_WARM_STARTED = False
+_WARM_LOCK = threading.Lock()
+
+
+def _warm_up():
+    d = tempfile.mkdtemp(prefix='warm_')
+    try:
+        from reportlab.pdfgen import canvas
+        pdf = os.path.join(d, 'warm.pdf')
+        c = canvas.Canvas(pdf)
+        c.drawString(72, 720, 'EggyPDF warm-up')
+        c.save()
+        _editable_pdf_to_docx(pdf, os.path.join(d, 'warm.docx'))
+        txt = os.path.join(d, 'warm.txt')
+        with open(txt, 'w') as fh:
+            fh.write('EggyPDF warm-up')
+        _office_to_pdf(txt, os.path.join(d, 'warm_lo.pdf'), timeout=90)
+        print("EggyPDF warm-up finished", flush=True)
+    except Exception as exc:  # warm-up is a speed-up only; never break the server
+        app.logger.warning("Warm-up skipped: %s", exc)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+@app.before_request
+def _start_warm_up_once():
+    global _WARM_STARTED
+    if _WARM_STARTED or os.environ.get('EGGY_WARMUP') != '1':
+        return None
+    with _WARM_LOCK:
+        if _WARM_STARTED:
+            return None
+        _WARM_STARTED = True
+    threading.Thread(target=_warm_up, daemon=True).start()
+    return None
 
 
 # ─── 5. WORD TO PDF ───
@@ -832,12 +941,12 @@ def pdf_to_jpg():
         out_dir = os.path.join(OUTPUT_FOLDER, uuid.uuid4().hex)
         os.makedirs(out_dir)
 
-        result = subprocess.run([
+        result = subprocess.run(_low([
             'gs', '-dNOPAUSE', '-dBATCH', '-dSAFER',
             '-sDEVICE=jpeg', f'-r{dpi}',
             f'-sOutputFile={out_dir}/page_%03d.jpg',
             saved
-        ], capture_output=True, timeout=120)
+        ]), capture_output=True, timeout=120)
 
         jpg_files = sorted([
             os.path.join(out_dir, fn)
@@ -883,12 +992,12 @@ def pdf_to_png():
         out_dir = os.path.join(OUTPUT_FOLDER, uuid.uuid4().hex)
         os.makedirs(out_dir)
 
-        subprocess.run([
+        subprocess.run(_low([
             'gs', '-dNOPAUSE', '-dBATCH', '-dSAFER',
             '-sDEVICE=png16m', f'-r{dpi}',
             f'-sOutputFile={out_dir}/page_%03d.png',
             saved
-        ], capture_output=True, timeout=120)
+        ]), capture_output=True, timeout=120)
 
         png_files = sorted([
             os.path.join(out_dir, fn)
@@ -1400,11 +1509,11 @@ def pdf_to_ppt():
         from pptx.util import Inches
         from PIL import Image as PILImage
 
-        result = subprocess.run([
+        result = subprocess.run(_low([
             'gs', '-dNOPAUSE', '-dBATCH', '-dSAFER',
             '-sDEVICE=png16m', '-r150',
             f'-sOutputFile={out_dir}/slide_%03d.png', saved
-        ], capture_output=True, timeout=180)
+        ]), capture_output=True, timeout=180)
 
         slides = sorted([
             os.path.join(out_dir, fn)
