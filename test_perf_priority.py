@@ -81,3 +81,27 @@ def test_one_request_compress_says_busy_when_the_line_is_full(monkeypatch):
             r = app.app.test_client().post('/api/compress', data={'file': (fh, 'a.pdf'), 'level': 'smart'},
                                            content_type='multipart/form-data')
         assert r.status_code == 503 and 'busy' in r.get_json()['error']
+
+
+def test_password_protected_pdf_gets_a_clear_message():
+    """Every tool tells the visitor to unlock first, instead of 'may be damaged...'."""
+    app = _app()
+    import pikepdf
+    with tempfile.TemporaryDirectory() as d:
+        src, locked, restricted = (os.path.join(d, n) for n in ('a.pdf', 'locked.pdf', 'restricted.pdf'))
+        _tiny_pdf(src)
+        with pikepdf.open(src) as p:
+            p.save(locked, encryption=pikepdf.Encryption(user='open123', owner='own123', R=6))
+        with pikepdf.open(src) as p:
+            p.save(restricted, encryption=pikepdf.Encryption(user='', owner='own123', R=6))
+        client = app.app.test_client()
+        for path, extra in [('/api/rotate', {'angle': '90'}), ('/api/pdf-to-jpg', {}), ('/api/pdf-to-text', {}),
+                            ('/api/watermark', {'text': 'X'}), ('/api/pdf-to-ppt', {}), ('/api/compress', {'level': 'smart'})]:
+            with open(locked, 'rb') as fh:
+                r = client.post(path, data={'file': (fh, 'locked.pdf'), **extra}, content_type='multipart/form-data')
+            assert r.status_code == 422 and r.get_json()['error'] == app.PASSWORD_MESSAGE, path
+        # A PDF that opens without a password (only editing restrictions) still works.
+        assert not app._needs_password(restricted)
+        with open(restricted, 'rb') as fh:
+            r = client.post('/api/rotate', data={'file': (fh, 'r.pdf'), 'angle': '90'}, content_type='multipart/form-data')
+        assert r.status_code == 200 and r.data[:5] == b'%PDF-'

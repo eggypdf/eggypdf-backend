@@ -86,8 +86,44 @@ class _ToolMessage(RuntimeError):
     """An error whose text is safe and useful to show the visitor as it is (busy, too complex)."""
 
 
+PASSWORD_MESSAGE = ("This PDF is password-protected. Unlock it first with our Unlock PDF tool "
+                    "(you'll need its password), then try again.")
+_PASSWORD_ERROR_NAMES = {'FileNotDecryptedError', 'PasswordError', 'PDFPasswordIncorrect',
+                         'PDFEncryptionError', 'DependencyError'}
+_PASSWORD_WORDS = ('not been decrypted', 'password-protected', 'pdfpasswordincorrect',
+                   'password required', 'incorrect password', 'encrypted')
+
+
+def _is_password_error(exc):
+    """True when the real cause is a PDF that needs a password (checks chained errors too)."""
+    seen = 0
+    while exc is not None and seen < 6:
+        name = type(exc).__name__
+        text = str(exc).lower()
+        if name in _PASSWORD_ERROR_NAMES and (name != 'DependencyError' or 'aes' in text or 'crypt' in text):
+            return True
+        if any(w in text for w in _PASSWORD_WORDS):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
+def _needs_password(path):
+    """True if the PDF cannot be opened without a password (owner-only restrictions are fine)."""
+    try:
+        import pikepdf
+        with pikepdf.Pdf.open(path):
+            return False
+    except Exception as exc:
+        return type(exc).__name__ == 'PasswordError'
+
+
 def _tool_error(label, exc):
     """Log the real error for us; show the visitor a clear message with no server paths."""
+    if _is_password_error(exc):
+        app.logger.info("%s: password-protected PDF", label)
+        return jsonify({"error": PASSWORD_MESSAGE}), 422
     if isinstance(exc, _ToolMessage):
         app.logger.warning("%s: %s", label, exc)
         return jsonify({"error": str(exc)}), 503
@@ -265,7 +301,7 @@ def split_pdf():
                               mimetype='application/zip')
     except pikepdf.PasswordError:
         cleanup(output_path)
-        return jsonify({'error': 'This PDF is password-protected. Unlock it first.'}), 422
+        return jsonify({'error': PASSWORD_MESSAGE}), 422
     except Exception:
         app.logger.exception('split_pdf processing failed')
         cleanup(output_path)
@@ -492,6 +528,9 @@ def compress_pdf():
     if os.path.getsize(saved) <= 0:
         cleanup(saved)
         return jsonify({"error": "The uploaded PDF is empty."}), 400
+    if _needs_password(saved):
+        cleanup(saved)
+        return jsonify({"error": PASSWORD_MESSAGE}), 422
 
     # Async mode (used by the site): answer immediately with a job id and let
     # the browser poll. No request is held open while Ghostscript works.
@@ -844,7 +883,7 @@ def _stamp_pages(saved, draw):
     from pypdf import Transformation
     reader = PdfReader(saved)
     if reader.is_encrypted and not reader.decrypt(''):
-        raise ValueError('this PDF is password-protected. Unlock it first with the Unlock PDF tool.')
+        raise ValueError(PASSWORD_MESSAGE)
     writer = PdfWriter(clone_from=reader)
     for i, page in enumerate(writer.pages):
         if page.get('/Rotate', 0) % 360:
@@ -937,6 +976,8 @@ def pdf_to_jpg():
     f.save(saved)
 
     try:
+        if _needs_password(saved):
+            raise ValueError(PASSWORD_MESSAGE)
         # Use ghostscript to render pages to images
         out_dir = os.path.join(OUTPUT_FOLDER, uuid.uuid4().hex)
         os.makedirs(out_dir)
@@ -989,6 +1030,8 @@ def pdf_to_png():
     f.save(saved)
 
     try:
+        if _needs_password(saved):
+            raise ValueError(PASSWORD_MESSAGE)
         out_dir = os.path.join(OUTPUT_FOLDER, uuid.uuid4().hex)
         os.makedirs(out_dir)
 
@@ -1505,6 +1548,8 @@ def pdf_to_ppt():
     out = make_output_path('pptx')
 
     try:
+        if _needs_password(saved):
+            raise ValueError(PASSWORD_MESSAGE)
         from pptx import Presentation
         from pptx.util import Inches
         from PIL import Image as PILImage
