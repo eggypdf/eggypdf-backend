@@ -65,51 +65,71 @@ def _clean_json_array(text: str, count: int) -> list[str]:
 
 
 def _gemini_list(api_key: str, prompt: str, count: int) -> list[str]:
-    """Use current production Flash models with a legacy 2.5 fallback."""
+    """Use current production Flash models with a legacy 2.5 fallback.
+
+    Free-tier Gemini keys are the first traffic Google drops when it is busy (503). When every
+    model was briefly busy, wait a moment and try once more before giving up. A set that is one
+    option short is still returned rather than failing the whole round.
+    """
     models = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash")
+    started = time.monotonic()
     transient = False
     rate_limited = False
-    for model in models:
-        try:
-            response = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": api_key},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {
-                        "responseMimeType": "application/json",
-                        "maxOutputTokens": 2200,
+    best: list[str] = []
+    for attempt in range(2):
+        if attempt:
+            # Retry only after quick busy answers, never after slow timeouts (keeps the wait short).
+            if not (transient or rate_limited) or time.monotonic() - started > 15:
+                break
+            time.sleep(2)
+            transient = rate_limited = False
+        for model in models:
+            try:
+                response = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": api_key},
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "responseMimeType": "application/json",
+                            "maxOutputTokens": 2200,
+                        },
                     },
-                },
-                timeout=30,
-            )
-        except requests.RequestException:
-            transient = True
-            continue
+                    timeout=25,
+                )
+            except requests.RequestException:
+                transient = True
+                continue
 
-        if response.status_code in (401, 403):
-            raise RuntimeError("AI service authentication failed.")
-        if response.status_code == 429:
-            rate_limited = True
-            continue
-        if response.status_code in (500, 502, 503, 504):
-            transient = True
-            continue
-        if response.status_code in (400, 404):
-            continue
-        if not response.ok:
-            continue
+            if response.status_code in (401, 403):
+                raise RuntimeError("AI service authentication failed.")
+            if response.status_code == 429:
+                rate_limited = True
+                continue
+            if response.status_code in (500, 502, 503, 504):
+                transient = True
+                continue
+            if response.status_code in (400, 404):
+                continue
+            if not response.ok:
+                continue
 
-        try:
-            data = response.json()
-            parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-            text = str((parts[0] if parts else {}).get("text") or "")
-            values = _clean_json_array(text, count)
-            if len(values) == count:
-                return values
-        except Exception:
-            continue
+            try:
+                data = response.json()
+                parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                text = str((parts[0] if parts else {}).get("text") or "")
+                values = _clean_json_array(text, count)
+                if len(values) == count:
+                    return values
+                if len(values) > len(best):
+                    best = values
+            except Exception:
+                continue
+        if len(best) >= count - 1:
+            return best
 
+    if len(best) >= max(2, count - 1):
+        return best
     if rate_limited:
         raise RuntimeError("AI is busy right now. Please try again in a minute.")
     if transient:
