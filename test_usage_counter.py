@@ -1,0 +1,64 @@
+import os
+import unittest
+from unittest.mock import MagicMock, patch
+
+from flask import Flask
+
+import usage_counter
+
+# A small app of its own: importing wsgi installs global Career patches that change other tests.
+app = Flask(__name__)
+app.register_blueprint(usage_counter.usage_counter_bp)
+
+ENV = {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_ANON_KEY": "anon-test",
+       "SUPABASE_SERVICE_ROLE_KEY": "service-test", "USAGE_STATS_KEY": "k" * 24}
+
+
+class UsageCounterTests(unittest.TestCase):
+    def setUp(self):
+        self.c = app.test_client()
+        p = patch.dict(os.environ, ENV); p.start(); self.addCleanup(p.stop)
+        usage_counter.usage_limits._hits.clear()
+
+    def send(self, body, ip="1.1.1.1"):
+        return self.c.post("/api/usage", data=body, content_type="text/plain", headers={"X-Forwarded-For": ip})
+
+    def test_valid_event_is_saved_without_identity(self):
+        with patch.object(usage_counter._pool, "submit") as sub:
+            self.assertEqual(self.send('{"t":"studio","a":"word","d":"mobile","n":true,"b":false,"file":"cv.pdf"}').status_code, 204)
+        row = sub.call_args[0][1]; usage_counter._waiting.release()
+        self.assertEqual(row, {"p_tool": "studio", "p_action": "word", "p_device": "mobile", "p_new": True, "p_back": False})
+
+    def test_bad_events_are_ignored(self):
+        with patch.object(usage_counter._pool, "submit") as sub:
+            for b in ("", "x", "[]", "null", '{"t":"a b","a":"pdf"}', '{"t":"studio","a":"hack"}', '{"t":"' + "a" * 900 + '","a":"pdf"}'):
+                self.assertEqual(self.send(b).status_code, 204)
+        sub.assert_not_called()
+
+    def test_flood_is_capped(self):
+        with patch.object(usage_counter._pool, "submit") as sub, patch.object(usage_counter, "_waiting"):
+            for _ in range(320):
+                self.send('{"t":"studio","a":"pdf"}', "2.2.2.2")
+        self.assertEqual(sub.call_count, 300)
+
+    def test_database_failure_is_silent_and_frees_the_slot(self):
+        with patch.object(usage_counter, "_rpc", side_effect=OSError):
+            before = usage_counter._waiting._value
+            usage_counter._waiting.acquire(); usage_counter._save({})
+            self.assertEqual(usage_counter._waiting._value, before)
+
+    def test_report_needs_the_key(self):
+        with patch.object(usage_counter, "_rpc") as rpc:
+            self.assertEqual(self.c.get("/api/usage/report").status_code, 401)
+            self.assertEqual(self.c.get("/api/usage/report", headers={"Authorization": "Bearer nope"}).status_code, 401)
+            rpc.assert_not_called()
+            with patch.dict(os.environ, {"USAGE_STATS_KEY": ""}):
+                self.assertEqual(self.c.get("/api/usage/report", headers={"Authorization": "Bearer "}).status_code, 503)
+            rpc.return_value = MagicMock(ok=True, status_code=200, json=lambda: {"rows": []})
+            r = self.c.get("/api/usage/report?days=7", headers={"Authorization": "Bearer " + "k" * 24})
+            self.assertEqual((r.status_code, r.json), (200, {"rows": []}))
+            self.assertEqual(rpc.call_args[0][1], {"p_days": 7})
+
+
+if __name__ == "__main__":
+    unittest.main()
