@@ -2,8 +2,8 @@
 import os
 import subprocess
 import tempfile
-
-import pytest
+import unittest
+from unittest import mock
 
 
 def _app():
@@ -37,14 +37,14 @@ def test_editable_conversion_makes_a_word_file():
         assert 'Hello from EggyPDF' in ' '.join(p.text for p in docx.Document(out).paragraphs)
 
 
-def test_editable_conversion_timeout_gives_a_clear_message(monkeypatch):
+def test_editable_conversion_timeout_gives_a_clear_message():
     app = _app()
 
     def slow(*a, **k):
         raise subprocess.TimeoutExpired(cmd='pdf2docx', timeout=1)
-    monkeypatch.setattr(app.subprocess, 'run', slow)
-    with pytest.raises(app._ToolMessage, match='too complex'):
-        app._editable_pdf_to_docx('in.pdf', 'out.docx')
+    with mock.patch.object(app.subprocess, 'run', slow):
+        with unittest.TestCase().assertRaisesRegex(app._ToolMessage, 'too complex'):
+            app._editable_pdf_to_docx('in.pdf', 'out.docx')
     # the slot is given back even after a timeout
     assert app._PDF2DOCX_SLOTS.acquire(timeout=1)
     app._PDF2DOCX_SLOTS.release()
@@ -71,10 +71,9 @@ def test_one_request_compress_returns_a_pdf_and_frees_its_place():
         assert app._compress_waiting == 0
 
 
-def test_one_request_compress_says_busy_when_the_line_is_full(monkeypatch):
+def test_one_request_compress_says_busy_when_the_line_is_full():
     app = _app()
-    monkeypatch.setattr(app, '_compress_waiting', app.COMPRESS_QUEUE)
-    with tempfile.TemporaryDirectory() as d:
+    with mock.patch.object(app, '_compress_waiting', app.COMPRESS_QUEUE), tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, 'a.pdf')
         _tiny_pdf(src)
         with open(src, 'rb') as fh:
@@ -105,3 +104,9 @@ def test_password_protected_pdf_gets_a_clear_message():
         with open(restricted, 'rb') as fh:
             r = client.post('/api/rotate', data={'file': (fh, 'r.pdf'), 'angle': '90'}, content_type='multipart/form-data')
         assert r.status_code == 200 and r.data[:5] == b'%PDF-'
+
+
+def load_tests(loader, tests, pattern):
+    """GitHub runs these with plain unittest, which does not pick up bare functions."""
+    return unittest.TestSuite(unittest.FunctionTestCase(f) for n, f in sorted(globals().items())
+                              if n.startswith('test_') and callable(f))
