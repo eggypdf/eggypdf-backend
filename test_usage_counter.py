@@ -27,7 +27,26 @@ class UsageCounterTests(unittest.TestCase):
         with patch.object(usage_counter._pool, "submit") as sub:
             self.assertEqual(self.send('{"t":"studio","a":"word","d":"mobile","n":true,"b":false,"file":"cv.pdf"}').status_code, 204)
         row = sub.call_args[0][1]; usage_counter._waiting.release()
-        self.assertEqual(row, {"p_tool": "studio", "p_action": "word", "p_device": "mobile", "p_new": True, "p_back": False})
+        self.assertEqual(row, {"p_tool": "studio", "p_action": "word", "p_device": "mobile", "p_new": True, "p_back": False,
+                               "p_country": "", "p_source": "", "p_lang": ""})
+
+    def test_details_are_checked(self):
+        with patch.object(usage_counter._pool, "submit") as sub, patch.object(usage_counter, "_waiting"):
+            self.send('{"t":"studio","a":"open","c":"AE","s":"tiktok","l":"ur"}')
+            self.send('{"t":"studio","a":"open","c":"<b>","s":"evil","l":"x1"}')
+        got = [[c[0][1][k] for k in ("p_country", "p_source", "p_lang")] for c in sub.call_args_list]
+        self.assertEqual(got, [["AE", "tiktok", "ur"], ["", "", ""]])
+
+    def test_bots_are_not_counted(self):
+        with patch.object(usage_counter._pool, "submit") as sub:
+            self.c.post("/api/usage", data='{"t":"studio","a":"open"}', headers={"User-Agent": "Googlebot/2.1"})
+        sub.assert_not_called()
+
+    def test_old_database_still_counts(self):
+        with patch.object(usage_counter, "_rpc", side_effect=[MagicMock(status_code=404), MagicMock(ok=True)]) as rpc:
+            usage_counter._waiting.acquire()
+            usage_counter._save({"p_tool": "studio", "p_country": "AE", "p_source": "", "p_lang": ""})
+        self.assertEqual(rpc.call_args[0][:2], ("usage_bump", {"p_tool": "studio"}))
 
     def test_bad_events_are_ignored(self):
         with patch.object(usage_counter._pool, "submit") as sub:
