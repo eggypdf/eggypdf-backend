@@ -37,6 +37,22 @@ class UsageCounterTests(unittest.TestCase):
         got = [[c[0][1][k] for k in ("p_country", "p_source", "p_lang")] for c in sub.call_args_list]
         self.assertEqual(got, [["AE", "tiktok", "ur"], ["", "", ""]])
 
+    def test_ping_only_touches_the_live_view(self):
+        with patch.object(usage_counter, "_rpc") as rpc:
+            usage_counter._waiting.acquire()
+            usage_counter._save({"p_tool": "studio", "p_action": "ping", "p_device": "mobile", "p_new": False,
+                                 "p_back": False, "p_country": "AE", "p_source": "google", "p_lang": "en"})
+        self.assertEqual([c[0][0] for c in rpc.call_args_list], ["usage_ping"])
+        self.assertNotIn("p_lang", rpc.call_args[0][1])
+
+    def test_live_needs_the_key_and_guessing_is_capped(self):
+        with patch.object(usage_counter, "_rpc") as rpc:
+            codes = [self.c.get("/api/usage/live", headers={"Authorization": "Bearer no"}).status_code for _ in range(32)]
+            self.assertEqual((codes[0], codes[-1]), (401, 429)); rpc.assert_not_called()
+            rpc.return_value = MagicMock(ok=True, status_code=200, json=lambda: {"now": []})
+            r = self.c.get("/api/usage/live", headers={"Authorization": "Bearer " + "k" * 24})
+            self.assertEqual((r.status_code, r.json), (200, {"now": []}))
+
     def test_bots_are_not_counted(self):
         with patch.object(usage_counter._pool, "submit") as sub:
             self.c.post("/api/usage", data='{"t":"studio","a":"open"}', headers={"User-Agent": "Googlebot/2.1"})
@@ -45,8 +61,8 @@ class UsageCounterTests(unittest.TestCase):
     def test_old_database_still_counts(self):
         with patch.object(usage_counter, "_rpc", side_effect=[MagicMock(status_code=404), MagicMock(ok=True)]) as rpc:
             usage_counter._waiting.acquire()
-            usage_counter._save({"p_tool": "studio", "p_country": "AE", "p_source": "", "p_lang": ""})
-        self.assertEqual(rpc.call_args[0][:2], ("usage_bump", {"p_tool": "studio"}))
+            usage_counter._save({"p_tool": "studio", "p_action": "open", "p_country": "AE", "p_source": "", "p_lang": ""})
+        self.assertEqual(rpc.call_args[0][:2], ("usage_bump", {"p_tool": "studio", "p_action": "open"}))
 
     def test_bad_events_are_ignored(self):
         with patch.object(usage_counter._pool, "submit") as sub:
@@ -63,7 +79,7 @@ class UsageCounterTests(unittest.TestCase):
     def test_database_failure_is_silent_and_frees_the_slot(self):
         with patch.object(usage_counter, "_rpc", side_effect=OSError):
             before = usage_counter._waiting._value
-            usage_counter._waiting.acquire(); usage_counter._save({})
+            usage_counter._waiting.acquire(); usage_counter._save({"p_action": "open"})
             self.assertEqual(usage_counter._waiting._value, before)
 
     def test_report_needs_the_key(self):
