@@ -44,6 +44,10 @@ def _rpc(name: str, body: dict, timeout: int):
 
 def _save(row: dict) -> None:
     try:
+        if row["p_action"] == "ping":  # "still using this tool", for the live view only
+            keep = ("p_tool", "p_action", "p_device", "p_country", "p_source")
+            _rpc("usage_ping", {k: row[k] for k in keep}, 10)
+            return
         r = _rpc("usage_track", row, 10)
         if r.status_code == 404:  # the newer database setup has not been run yet
             basic = {k: v for k, v in row.items() if k not in ("p_country", "p_source", "p_lang")}
@@ -64,12 +68,14 @@ def record():
         tool, action = str(d["t"]), str(d["a"])
     except (ValueError, KeyError, TypeError):
         return "", 204
-    if not _TOOL_RE.fullmatch(tool) or action not in ACTIONS:
+    if not _TOOL_RE.fullmatch(tool) or action not in ACTIONS | {"ping"}:
         return "", 204
     if _BOT_RE.search(request.headers.get("User-Agent") or ""):
         return "", 204
     country, source, lang = (str(d.get(k) or "") for k in ("c", "s", "l"))
-    if usage_limits.reserve([(f"usage:{usage_limits.client_ip()}", 300, 3600)]) is None:
+    # Many phones can share one mobile-network address, so pings get their own, larger allowance.
+    bucket, cap = ("usage-ping", 1500) if action == "ping" else ("usage", 300)
+    if usage_limits.reserve([(f"{bucket}:{usage_limits.client_ip()}", cap, 3600)]) is None:
         return "", 204
     if _waiting.acquire(blocking=False):
         _pool.submit(_save, {
@@ -83,25 +89,37 @@ def record():
     return "", 204
 
 
-@usage_counter_bp.get("/api/usage/report")
-def report():
+def _guarded(bucket: str, cap: int, rpc: str, body: dict):
     key = os.getenv("USAGE_STATS_KEY", "").strip()
     if len(key) < 16:
         return jsonify(error="The stats key is not set in Render yet (USAGE_STATS_KEY, at least 16 characters)."), 503
-    if usage_limits.reserve([(f"usage-report:{usage_limits.client_ip()}", 60, 3600)]) is None:
+    if usage_limits.reserve([(f"{bucket}:{usage_limits.client_ip()}", cap, 3600)]) is None:
         return jsonify(error="Too many tries. Wait an hour and try again."), 429
     sent = (request.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
     if not hmac.compare_digest(sent.encode(), key.encode()):
+        # Wrong keys share one small allowance, whichever address they were sent to.
+        if usage_limits.reserve([(f"usage-badkey:{usage_limits.client_ip()}", 30, 3600)]) is None:
+            return jsonify(error="Too many tries. Wait an hour and try again."), 429
         return jsonify(error="That key is not correct."), 401
-    days = min(365, max(1, request.args.get("days", 30, type=int) or 30))
     try:
-        r = _rpc("usage_report", {"p_days": days}, 20)
+        r = _rpc(rpc, body, 20)
     except Exception:
         return jsonify(error="The database could not be reached. Try again in a minute."), 502
     if r.status_code == 404:
-        return jsonify(error="The counter table is missing. Run 005_usage_counter.sql in Supabase."), 503
+        return jsonify(error="The database setup is missing. Run usage_insights_setup.sql in Supabase.", setup=True), 503
     if not r.ok:
         return jsonify(error=f"The database refused the request ({r.status_code})."), 502
     out = jsonify(r.json())
     out.headers["Cache-Control"] = "no-store"
     return out
+
+
+@usage_counter_bp.get("/api/usage/report")
+def report():
+    days = min(365, max(1, request.args.get("days", 30, type=int) or 30))
+    return _guarded("usage-report", 90, "usage_report", {"p_days": days})
+
+
+@usage_counter_bp.get("/api/usage/live")
+def live():
+    return _guarded("usage-live", 600, "usage_live_view", {})
