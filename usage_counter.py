@@ -1,7 +1,7 @@
 """Private usage counter: which tool was used, how, and on which kind of device.
 
-The browser sends only a tool name, an action, "mobile"/"desktop" and two
-yes/no flags. Nothing that identifies a visitor or a file is received or stored.
+The browser sends only a tool name, an action, "mobile"/"desktop", two yes/no
+flags, a country code, a traffic source from a fixed list and a language code. Nothing that identifies a visitor or a file is received or stored.
 The report needs USAGE_STATS_KEY, set by the owner in Render.
 """
 from __future__ import annotations
@@ -28,6 +28,11 @@ ACTIONS = {
     "share", "import_pdf", "import_word", "import_excel",
 }
 _TOOL_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,39}")
+SOURCES = {
+    "google", "bing", "search", "tiktok", "instagram", "facebook", "youtube", "whatsapp", "x", "linkedin",
+    "pinterest", "reddit", "telegram", "snapchat", "ai", "direct", "other",
+}
+_BOT_RE = re.compile(r"bot|crawl|spider|slurp|headless|lighthouse|claude-agent|facebookexternalhit|preview", re.I)
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="usage")
 _waiting = threading.BoundedSemaphore(200)
 
@@ -39,7 +44,10 @@ def _rpc(name: str, body: dict, timeout: int):
 
 def _save(row: dict) -> None:
     try:
-        r = _rpc("usage_bump", row, 10)
+        r = _rpc("usage_track", row, 10)
+        if r.status_code == 404:  # the newer database setup has not been run yet
+            basic = {k: v for k, v in row.items() if k not in ("p_country", "p_source", "p_lang")}
+            r = _rpc("usage_bump", basic, 10)
         if not r.ok:
             log.warning("usage counter: database answered %s", r.status_code)
     except Exception as exc:  # never let counting disturb the tools
@@ -58,6 +66,9 @@ def record():
         return "", 204
     if not _TOOL_RE.fullmatch(tool) or action not in ACTIONS:
         return "", 204
+    if _BOT_RE.search(request.headers.get("User-Agent") or ""):
+        return "", 204
+    country, source, lang = (str(d.get(k) or "") for k in ("c", "s", "l"))
     if usage_limits.reserve([(f"usage:{usage_limits.client_ip()}", 300, 3600)]) is None:
         return "", 204
     if _waiting.acquire(blocking=False):
@@ -65,6 +76,9 @@ def record():
             "p_tool": tool, "p_action": action,
             "p_device": "mobile" if d.get("d") == "mobile" else "desktop",
             "p_new": d.get("n") is True, "p_back": d.get("b") is True,
+            "p_country": country if re.fullmatch(r"[A-Z]{2}", country) and country != "XX" else "",
+            "p_source": source if source in SOURCES else "",
+            "p_lang": lang if re.fullmatch(r"[a-z]{2,3}", lang) else "",
         })
     return "", 204
 
