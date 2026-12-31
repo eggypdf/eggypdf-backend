@@ -6,6 +6,7 @@ from burning AI quota or CPU, not to bill anyone.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 import threading
 import time
@@ -18,9 +19,40 @@ _hits: dict[str, deque] = defaultdict(deque)
 _lock = threading.Lock()
 
 
+# Cloudflare's stand-in address for its own Workers: many visitors would share it.
+_SHARED_NETS = (ipaddress.ip_network("2a06:98c0:3600::/48"),)
+_MAX_KEYS = 20_000
+
+
 def client_ip() -> str:
-    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return fwd or (request.remote_addr or "unknown")
+    """The visitor's address, for limits.
+
+    Render sits behind Cloudflare, which always overwrites CF-Connecting-IP with the real
+    address. X-Forwarded-For only gets appended to, so its first entry can be made up by the
+    sender; it is used only when the Cloudflare header is absent (local runs, tests).
+    IPv6 is cut to its /64, because one connection owns that whole range.
+    """
+    for raw in (request.headers.get("CF-Connecting-IP") or "",
+                (request.headers.get("X-Forwarded-For") or "").split(",")[0],
+                request.remote_addr or ""):
+        try:
+            ip = ipaddress.ip_address(raw.strip())
+        except ValueError:
+            continue
+        if any(ip in net for net in _SHARED_NETS if net.version == ip.version):
+            continue
+        if ip.version == 6:
+            if ip.ipv4_mapped:
+                return str(ip.ipv4_mapped)
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+        return str(ip)
+    return "unknown"
+
+
+def _forget_old(now: float) -> None:
+    """Drop addresses not seen for a day, so the table cannot grow without end (lock held)."""
+    for key in [k for k, q in _hits.items() if not q or now - q[-1] > DAY]:
+        del _hits[key]
 
 
 def device_id(value) -> str:
@@ -37,6 +69,8 @@ def reserve(limits: list[tuple[str, int, int]]) -> float | None:
     """
     now = time.time()
     with _lock:
+        if len(_hits) > _MAX_KEYS:
+            _forget_old(now)
         for key, limit, window in limits:
             q = _hits[key]
             while q and now - q[0] > window:

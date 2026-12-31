@@ -119,6 +119,15 @@ def _needs_password(path):
         return type(exc).__name__ == 'PasswordError'
 
 
+def _image_dpi():
+    """Image quality for PDF to JPG/PNG. Kept within the choices on the page: a huge number
+    would make one request fill the server's memory."""
+    try:
+        return max(36, min(300, int(request.form.get('dpi', 150))))
+    except (TypeError, ValueError):
+        return 150
+
+
 def _tool_error(label, exc):
     """Log the real error for us; show the visitor a clear message with no server paths."""
     if _is_password_error(exc):
@@ -971,7 +980,7 @@ def pdf_to_jpg():
     if not f or not allowed_file(f.filename, {'pdf'}):
         return jsonify({"error": "Please upload a valid PDF file."}), 400
 
-    dpi = int(request.form.get('dpi', 150))
+    dpi = _image_dpi()
     saved = os.path.join(UPLOAD_FOLDER, f"{uuid.uuid4().hex}.pdf")
     f.save(saved)
 
@@ -1025,7 +1034,7 @@ def pdf_to_png():
     if not f or not allowed_file(f.filename, {'pdf'}):
         return jsonify({"error": "Please upload a valid PDF file."}), 400
 
-    dpi = int(request.form.get('dpi', 150))
+    dpi = _image_dpi()
     saved = os.path.join(UPLOAD_FOLDER, f"{uuid.uuid4().hex}.pdf")
     f.save(saved)
 
