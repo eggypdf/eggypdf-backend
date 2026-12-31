@@ -20,6 +20,8 @@ from collections import Counter, defaultdict, deque
 import requests
 from flask import Blueprint, jsonify, request
 
+import usage_limits
+
 import career_ai
 
 resume_keywords_bp = Blueprint("resume_keywords", __name__, url_prefix="/api/resume")
@@ -57,8 +59,7 @@ abu dhabi sharjah please etc within across ensure provide support related releva
 
 
 def _client_ip() -> str:
-    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return fwd or (request.remote_addr or "unknown")
+    return usage_limits.client_ip()
 
 
 def _allowed(key: str) -> bool:

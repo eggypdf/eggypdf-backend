@@ -29,6 +29,8 @@ from collections import defaultdict, deque
 import requests
 from flask import Blueprint, jsonify, request
 
+import usage_limits
+
 import career_ai
 from career_v2 import extract_resume_upload
 
@@ -71,8 +73,7 @@ RESUME TEXT:
 
 
 def _client_ip() -> str:
-    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return fwd or (request.remote_addr or "unknown")
+    return usage_limits.client_ip()
 
 
 def _device_id() -> str:

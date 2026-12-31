@@ -424,6 +424,33 @@ def _patch_temp_file_delivery() -> None:
     app_module._eggy_temp_delivery_patched = True
 
 
+# File tools: per visitor address. High on purpose, because a whole office or mobile network can
+# share one address; it only stops scripts that keep the server busy for everyone else.
+TOOL_PATHS = {f"/api/{name}" for name in (
+    "merge", "split", "compress", "pdf-to-word", "word-to-pdf", "jpg-to-pdf", "watermark", "protect",
+    "pdf-to-jpg", "pdf-to-png", "png-to-pdf", "rotate", "delete-pages", "unlock", "page-numbers", "crop",
+    "ppt-to-pdf", "excel-to-pdf", "pdf-to-excel", "pdf-to-text", "pdf-to-ppt")}
+
+
+def _limit_from_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, "") or default))
+    except ValueError:
+        return default
+
+
+def _tool_limit():
+    """Runs before a file tool. Returns a clear message when one address sends far too many files."""
+    if request.method != "POST" or request.path.rstrip("/") not in TOOL_PATHS:
+        return None
+    ip = usage_limits.client_ip()
+    limits = [(f"tool-min:{ip}", _limit_from_env("TOOL_FILES_PER_MINUTE", 40), 60),
+              (f"tool-hour:{ip}", _limit_from_env("TOOL_FILES_PER_HOUR", 400), 3600)]
+    if usage_limits.reserve(limits) is None:
+        return jsonify({"error": "Too many files from your network at once. Please wait a minute and try again."}), 429
+    return None
+
+
 def install(app) -> None:
     """Install production hardening after all blueprints are registered."""
     if getattr(app, "_eggy_launch_hardening_installed", False):
@@ -448,5 +475,6 @@ def install(app) -> None:
     if "resume.email_resume" in app.view_functions:
         app.view_functions["resume.email_resume"] = _career_email_resume
 
+    app.before_request(_tool_limit)
     _patch_temp_file_delivery()
     app._eggy_launch_hardening_installed = True
